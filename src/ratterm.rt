@@ -1,0 +1,2475 @@
+//! ratterm — a crossterm-style terminal I/O library for Rattle.
+//!
+//! Copy this file into your crate's `src/` folder, add `mod ratterm;`, and use
+//! `ratterm::*`. It targets x86-64 Linux terminals with ANSI/VT support.
+//!
+//! Covered: raw mode, alternate screen, cursor movement/visibility, clearing,
+//! scrolling, truecolor / 256-colour / ANSI styles, attributes, synchronized
+//! updates, mouse capture, focus events, bracketed paste, keyboard enhancement
+//! flags, titles, window size, a buffered command encoder, and a non-blocking
+//! event reader with UTF-8, legacy, Kitty CSI-u, SGR/X10 mouse and SIGWINCH
+//! resize decoding.
+//!
+//! Rattle's `std::os::linux` currently exposes `ioctl_tcgets` (TCGETS) but not
+//! TCSETS, so raw mode sends TCSETS through the same ioctl wrapper. That makes
+//! the raw-mode path an **unproved** Rattle build; use `rattle-run` without
+//! `--proved`. Everything else is plain safe Rattle Rust-dialect code.
+
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::signal::{Signal, Signals};
+use std::time::{Duration, Instant};
+
+// ── Linux terminal primitives ───────────────────────────────────────────────
+
+const TCGETS: u32 = 0x5401;
+const TCSETS: u32 = 0x5402;
+const TIOCGWINSZ: u32 = 0x5413;
+const STDIN: u32 = 0;
+const STDOUT: u32 = 1;
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
+const POLLIN: i16 = 1;
+const ESC_TIMEOUT_MS: u64 = 25;
+
+fn errno_error(errno: i32) -> io::Error {
+    io::Error::from_raw_os_error(errno)
+}
+
+fn check(ret: isize) -> io::Result<isize> {
+    if ret < 0 {
+        Err(errno_error((-ret) as i32))
+    } else {
+        Ok(ret)
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24)
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset] = (value & 0xff) as u8;
+    bytes[offset + 1] = ((value >> 8) & 0xff) as u8;
+    bytes[offset + 2] = ((value >> 16) & 0xff) as u8;
+    bytes[offset + 3] = ((value >> 24) & 0xff) as u8;
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    (bytes[offset] as u16) | ((bytes[offset + 1] as u16) << 8)
+}
+
+fn termios_get(fd: u32) -> io::Result<[u8; 36]> {
+    let mut settings = [0u8; 36];
+    check(linux::ioctl_tcgets(fd, TCGETS, &mut settings))?;
+    Ok(settings)
+}
+
+fn termios_set(fd: u32, settings: &mut [u8; 36]) -> io::Result<()> {
+    // TCSETS goes through Rattle's ioctl wrapper; see the module docs.
+    check(linux::ioctl_tcgets(fd, TCSETS, settings)).map(|_| ())
+}
+
+/// A terminal descriptor if `fd` refers to a tty.
+pub fn is_tty(fd: i32) -> bool {
+    if fd < 0 || fd > 0x7fff_ffff {
+        return false;
+    }
+    let mut settings = [0u8; 36];
+    linux::ioctl_tcgets(fd as u32, TCGETS, &mut settings) == 0
+}
+
+/// True while stdin has canonical mode or echo turned on.
+pub fn is_raw_mode_enabled() -> bool {
+    match termios_get(STDIN) {
+        Ok(settings) => (read_u32(&settings, 12) & (ICANON | ECHO)) == 0,
+        Err(_) => false,
+    }
+}
+
+const ICANON: u32 = 0x2;
+const ECHO: u32 = 0x8;
+
+/// RAII raw-mode guard. Restores the previous termios on drop or `restore()`.
+pub struct RawMode {
+    original: [u8; 36],
+    active: bool,
+}
+
+impl RawMode {
+    pub fn enable() -> io::Result<Self> {
+        let original = termios_get(STDIN)?;
+        let mut raw = original;
+        let iflag = read_u32(&raw, 0) & !0x5eb;
+        write_u32(&mut raw, 0, iflag);
+        let oflag = read_u32(&raw, 4) & !0x1;
+        write_u32(&mut raw, 4, oflag);
+        let cflag = (read_u32(&raw, 8) & !0x130) | 0x30;
+        write_u32(&mut raw, 8, cflag);
+        let lflag = read_u32(&raw, 12) & !0x804b;
+        write_u32(&mut raw, 12, lflag);
+        raw[22] = 0; // VTIME
+        raw[23] = 1; // VMIN
+        termios_set(STDIN, &mut raw)?;
+        Ok(RawMode {
+            original,
+            active: true,
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Restore the original terminal mode now; idempotent.
+    pub fn restore(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let mut original = self.original;
+        termios_set(STDIN, &mut original)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSize {
+    pub columns: u16,
+    pub rows: u16,
+    pub width: u16,  // pixels
+    pub height: u16, // pixels
+}
+
+fn window_size_fd(fd: u32) -> io::Result<WindowSize> {
+    let mut buf = [0u8; 8];
+    check(linux::ioctl_tiocgwinsz(fd, TIOCGWINSZ, &mut buf))?;
+    Ok(WindowSize {
+        rows: u16_at(&buf, 0),
+        columns: u16_at(&buf, 2),
+        width: u16_at(&buf, 4),
+        height: u16_at(&buf, 6),
+    })
+}
+
+/// Terminal size as `(columns, rows)` in cells.
+pub fn terminal_size() -> io::Result<(u16, u16)> {
+    match window_size_fd(STDOUT).or_else(|_| window_size_fd(STDIN)) {
+        Ok(size) => Ok((size.columns, size.rows)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Full window size including pixel dimensions when the terminal reports them.
+pub fn window_size() -> io::Result<WindowSize> {
+    window_size_fd(STDOUT).or_else(|_| window_size_fd(STDIN))
+}
+
+fn write_all_fd(fd: u32, bytes: &[u8]) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let result = linux::write(fd, &bytes[offset..]);
+        if result < 0 {
+            let errno = (-result) as i32;
+            if errno == EINTR {
+                continue;
+            }
+            return Err(errno_error(errno));
+        }
+        if result == 0 {
+            return Err(io::Error::new(ErrorKind::WriteZero, "write returned zero"));
+        }
+        offset += result as usize;
+    }
+    Ok(())
+}
+
+// ── Text and number helpers (zero-allocation ANSI encoding) ─────────────────
+
+fn push_u32(out: &mut Vec<u8>, mut value: u32) {
+    if value == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    while value > 0 {
+        digits[len] = (value % 10) as u8 + b'0';
+        value /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(digits[len]);
+    }
+}
+
+// ── Colours, attributes and styles ──────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
+    Reset,
+    Black,
+    DarkGrey,
+    Red,
+    DarkRed,
+    Green,
+    DarkGreen,
+    Yellow,
+    DarkYellow,
+    Blue,
+    DarkBlue,
+    Magenta,
+    DarkMagenta,
+    Cyan,
+    DarkCyan,
+    White,
+    Grey,
+    Rgb(u8, u8, u8),
+    AnsiValue(u8),
+}
+
+fn push_rgb(out: &mut Vec<u8>, r: u8, g: u8, b: u8) {
+    out.push(b';');
+    push_u32(out, r as u32);
+    out.push(b';');
+    push_u32(out, g as u32);
+    out.push(b';');
+    push_u32(out, b as u32);
+}
+
+fn push_color_params(out: &mut Vec<u8>, color: Color, ground: u8) {
+    if color == Color::Reset {
+        // SGR 39 / 49 / 59: default foreground, background, underline colour.
+        push_u32(out, ground as u32 + 1);
+        return;
+    }
+    push_u32(out, ground as u32);
+    match color {
+        Color::Reset => {}
+        Color::Black => out.extend_from_slice(b";5;0"),
+        Color::DarkRed => out.extend_from_slice(b";5;1"),
+        Color::DarkGreen => out.extend_from_slice(b";5;2"),
+        Color::DarkYellow => out.extend_from_slice(b";5;3"),
+        Color::DarkBlue => out.extend_from_slice(b";5;4"),
+        Color::DarkMagenta => out.extend_from_slice(b";5;5"),
+        Color::DarkCyan => out.extend_from_slice(b";5;6"),
+        Color::Grey => out.extend_from_slice(b";5;7"),
+        Color::DarkGrey => out.extend_from_slice(b";5;8"),
+        Color::Red => out.extend_from_slice(b";5;9"),
+        Color::Green => out.extend_from_slice(b";5;10"),
+        Color::Yellow => out.extend_from_slice(b";5;11"),
+        Color::Blue => out.extend_from_slice(b";5;12"),
+        Color::Magenta => out.extend_from_slice(b";5;13"),
+        Color::Cyan => out.extend_from_slice(b";5;14"),
+        Color::White => out.extend_from_slice(b";5;15"),
+        Color::AnsiValue(value) => {
+            out.extend_from_slice(b";5;");
+            push_u32(out, value as u32);
+        }
+        Color::Rgb(r, g, b) => {
+            out.extend_from_slice(b";2");
+            push_rgb(out, r, g, b);
+        }
+    }
+}
+
+fn queue_color(out: &mut Vec<u8>, color: Color, ground: u8) {
+    out.extend_from_slice(b"\x1b[");
+    push_color_params(out, color, ground);
+    out.push(b'm');
+}
+
+fn queue_colors(out: &mut Vec<u8>, foreground: Option<Color>, background: Option<Color>) {
+    if foreground.is_none() && background.is_none() {
+        return;
+    }
+    out.extend_from_slice(b"\x1b[");
+    let mut first = true;
+    if let Some(color) = foreground {
+        push_color_params(out, color, 38);
+        first = false;
+    }
+    if let Some(color) = background {
+        if !first {
+            out.push(b';');
+        }
+        push_color_params(out, color, 48);
+    }
+    out.push(b'm');
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attribute {
+    Reset,
+    Bold,
+    Dim,
+    Italic,
+    Underlined,
+    DoubleUnderlined,
+    UnderCurled,
+    UnderDotted,
+    UnderDashed,
+    SlowBlink,
+    RapidBlink,
+    Reverse,
+    Hidden,
+    CrossedOut,
+    Fraktur,
+    NormalIntensity,
+    NotItalic,
+    NotUnderlined,
+    NotCrossedOut,
+    NoBlink,
+    NoReverse,
+    NoHidden,
+    Framed,
+    Encircled,
+    OverLined,
+    NotFramed,
+    NotEncircled,
+    NotOverLined,
+    Superscript,
+    Subscript,
+    NotSuperscript,
+    NotSubscript,
+}
+
+impl Attribute {
+    pub fn sgr(self) -> &'static str {
+        match self {
+            Attribute::Reset => "0",
+            Attribute::Bold => "1",
+            Attribute::Dim => "2",
+            Attribute::Italic => "3",
+            Attribute::Underlined => "4",
+            Attribute::DoubleUnderlined => "21",
+            Attribute::UnderCurled => "4:3",
+            Attribute::UnderDotted => "4:4",
+            Attribute::UnderDashed => "4:5",
+            Attribute::SlowBlink => "5",
+            Attribute::RapidBlink => "6",
+            Attribute::Reverse => "7",
+            Attribute::Hidden => "8",
+            Attribute::CrossedOut => "9",
+            Attribute::Fraktur => "20",
+            Attribute::NormalIntensity => "22",
+            Attribute::NotItalic => "23",
+            Attribute::NotUnderlined => "24",
+            Attribute::NotCrossedOut => "29",
+            Attribute::NoBlink => "25",
+            Attribute::NoReverse => "27",
+            Attribute::NoHidden => "28",
+            Attribute::Framed => "51",
+            Attribute::Encircled => "52",
+            Attribute::OverLined => "53",
+            Attribute::NotFramed => "54",
+            Attribute::NotEncircled => "54",
+            Attribute::NotOverLined => "55",
+            Attribute::Superscript => "73",
+            Attribute::Subscript => "74",
+            Attribute::NotSuperscript => "75",
+            Attribute::NotSubscript => "75",
+        }
+    }
+
+    pub fn bit(self) -> u64 {
+        let index = match self {
+            Attribute::Reset => 0,
+            Attribute::Bold => 1,
+            Attribute::Dim => 2,
+            Attribute::Italic => 3,
+            Attribute::Underlined => 4,
+            Attribute::DoubleUnderlined => 5,
+            Attribute::UnderCurled => 6,
+            Attribute::UnderDotted => 7,
+            Attribute::UnderDashed => 8,
+            Attribute::SlowBlink => 9,
+            Attribute::RapidBlink => 10,
+            Attribute::Reverse => 11,
+            Attribute::Hidden => 12,
+            Attribute::CrossedOut => 13,
+            Attribute::Fraktur => 14,
+            Attribute::NormalIntensity => 15,
+            Attribute::NotItalic => 16,
+            Attribute::NotUnderlined => 17,
+            Attribute::NotCrossedOut => 18,
+            Attribute::NoBlink => 19,
+            Attribute::NoReverse => 20,
+            Attribute::NoHidden => 21,
+            Attribute::Framed => 22,
+            Attribute::Encircled => 23,
+            Attribute::OverLined => 24,
+            Attribute::NotFramed => 25,
+            Attribute::NotEncircled => 26,
+            Attribute::NotOverLined => 27,
+            Attribute::Superscript => 28,
+            Attribute::Subscript => 29,
+            Attribute::NotSuperscript => 30,
+            Attribute::NotSubscript => 31,
+        };
+        1u64 << index
+    }
+}
+
+const ATTRIBUTES: [Attribute; 32] = [
+    Attribute::Reset,
+    Attribute::Bold,
+    Attribute::Dim,
+    Attribute::Italic,
+    Attribute::Underlined,
+    Attribute::DoubleUnderlined,
+    Attribute::UnderCurled,
+    Attribute::UnderDotted,
+    Attribute::UnderDashed,
+    Attribute::SlowBlink,
+    Attribute::RapidBlink,
+    Attribute::Reverse,
+    Attribute::Hidden,
+    Attribute::CrossedOut,
+    Attribute::Fraktur,
+    Attribute::NormalIntensity,
+    Attribute::NotItalic,
+    Attribute::NotUnderlined,
+    Attribute::NotCrossedOut,
+    Attribute::NoBlink,
+    Attribute::NoReverse,
+    Attribute::NoHidden,
+    Attribute::Framed,
+    Attribute::Encircled,
+    Attribute::OverLined,
+    Attribute::NotFramed,
+    Attribute::NotEncircled,
+    Attribute::NotOverLined,
+    Attribute::Superscript,
+    Attribute::Subscript,
+    Attribute::NotSuperscript,
+    Attribute::NotSubscript,
+];
+
+/// A compact bitset of SGR [`Attribute`]s (mirrors crossterm's `Attributes`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attributes(u64);
+
+impl Attributes {
+    pub const NONE: Self = Self(0);
+    pub const BOLD: Self = Self(1 << 1);
+    pub const DIM: Self = Self(1 << 2);
+    pub const ITALIC: Self = Self(1 << 3);
+    pub const UNDERLINED: Self = Self(1 << 4);
+    pub const DOUBLE_UNDERLINED: Self = Self(1 << 5);
+    pub const UNDER_CURLED: Self = Self(1 << 6);
+    pub const UNDER_DOTTED: Self = Self(1 << 7);
+    pub const UNDER_DASHED: Self = Self(1 << 8);
+    pub const SLOW_BLINK: Self = Self(1 << 9);
+    pub const RAPID_BLINK: Self = Self(1 << 10);
+    pub const REVERSE: Self = Self(1 << 11);
+    pub const HIDDEN: Self = Self(1 << 12);
+    pub const CROSSED_OUT: Self = Self(1 << 13);
+    pub const FRAKTUR: Self = Self(1 << 14);
+    pub const NORMAL_INTENSITY: Self = Self(1 << 15);
+    pub const NOT_ITALIC: Self = Self(1 << 16);
+    pub const NOT_UNDERLINED: Self = Self(1 << 17);
+    pub const NOT_CROSSED_OUT: Self = Self(1 << 18);
+    pub const NO_BLINK: Self = Self(1 << 19);
+    pub const NO_REVERSE: Self = Self(1 << 20);
+    pub const NO_HIDDEN: Self = Self(1 << 21);
+    pub const FRAMED: Self = Self(1 << 22);
+    pub const ENCIRCLED: Self = Self(1 << 23);
+    pub const OVER_LINED: Self = Self(1 << 24);
+    pub const NOT_FRAMED: Self = Self(1 << 25);
+    pub const NOT_ENCIRCLED: Self = Self(1 << 26);
+    pub const NOT_OVER_LINED: Self = Self(1 << 27);
+    pub const SUPERSCRIPT: Self = Self(1 << 28);
+    pub const SUBSCRIPT: Self = Self(1 << 29);
+    pub const NOT_SUPERSCRIPT: Self = Self(1 << 30);
+    pub const NOT_SUBSCRIPT: Self = Self(1 << 31);
+
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_bits_truncate(bits: u64) -> Self {
+        Attributes(bits & 0xffff_ffff)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    pub fn with(self, other: Self) -> Self {
+        Attributes(self.0 | other.0)
+    }
+}
+
+/// A complete text style. Copyable and cheap to pass around.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Option<Color>,
+    pub bg: Option<Color>,
+    pub underline_color: Option<Color>,
+    pub attributes: Attributes,
+}
+
+impl Style {
+    pub fn new() -> Self {
+        Style::default()
+    }
+    pub fn fg(mut self, color: Color) -> Self {
+        self.fg = Some(color);
+        self
+    }
+    pub fn bg(mut self, color: Color) -> Self {
+        self.bg = Some(color);
+        self
+    }
+    pub fn underline_color(mut self, color: Color) -> Self {
+        self.underline_color = Some(color);
+        self
+    }
+    pub fn add_attribute(mut self, attribute: Attribute) -> Self {
+        self.attributes.insert(Attributes(attribute.bit()));
+        self
+    }
+    pub fn remove_attribute(mut self, attribute: Attribute) -> Self {
+        self.attributes.remove(Attributes(attribute.bit()));
+        self
+    }
+    pub fn bold(self) -> Self {
+        self.add_attribute(Attribute::Bold)
+    }
+    pub fn dim(self) -> Self {
+        self.add_attribute(Attribute::Dim)
+    }
+    pub fn italic(self) -> Self {
+        self.add_attribute(Attribute::Italic)
+    }
+    pub fn underlined(self) -> Self {
+        self.add_attribute(Attribute::Underlined)
+    }
+    pub fn reversed(self) -> Self {
+        self.add_attribute(Attribute::Reverse)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledContent {
+    pub text: String,
+    pub style: Style,
+}
+
+/// Attach a style to text (crossterm's `Stylize::style` / `StyledContent`).
+pub fn styled(text: &str, style: Style) -> StyledContent {
+    StyledContent {
+        text: text.to_string(),
+        style,
+    }
+}
+
+/// Optional foreground and background colors, set together by [`Command::SetColors`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Colors {
+    pub foreground: Option<Color>,
+    pub background: Option<Color>,
+}
+
+impl Colors {
+    pub fn new(foreground: Color, background: Color) -> Self {
+        Colors {
+            foreground: Some(foreground),
+            background: Some(background),
+        }
+    }
+    pub fn foreground(color: Color) -> Self {
+        Colors {
+            foreground: Some(color),
+            background: None,
+        }
+    }
+    pub fn background(color: Color) -> Self {
+        Colors {
+            foreground: None,
+            background: Some(color),
+        }
+    }
+}
+
+/// Colours and attributes used by [`Command::SetStyle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContentStyle {
+    pub foreground_color: Option<Color>,
+    pub background_color: Option<Color>,
+    pub underline_color: Option<Color>,
+    pub attributes: Attributes,
+}
+
+impl ContentStyle {
+    pub fn new() -> Self {
+        ContentStyle::default()
+    }
+    pub fn foreground_color(mut self, color: Color) -> Self {
+        self.foreground_color = Some(color);
+        self
+    }
+    pub fn background_color(mut self, color: Color) -> Self {
+        self.background_color = Some(color);
+        self
+    }
+    pub fn underline_color(mut self, color: Color) -> Self {
+        self.underline_color = Some(color);
+        self
+    }
+    pub fn attributes(mut self, attributes: Attributes) -> Self {
+        self.attributes = attributes;
+        self
+    }
+}
+
+/// Logical OR for modifier bitsets.
+impl std::ops::BitOr for Attributes {
+    type Output = Attributes;
+    fn bitor(self, other: Attributes) -> Attributes {
+        Attributes(self.0 | other.0)
+    }
+}
+
+// ── Commands and buffered execution ─────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearType {
+    All,
+    Purge,
+    FromCursorDown,
+    FromCursorUp,
+    CurrentLine,
+    UntilNewLine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardEnhancementFlags(u8);
+
+impl KeyboardEnhancementFlags {
+    pub const NONE: Self = Self(0);
+    pub const DISAMBIGUATE_ESCAPE_CODES: Self = Self(1);
+    pub const REPORT_EVENT_TYPES: Self = Self(2);
+    pub const REPORT_ALTERNATE_KEYS: Self = Self(4);
+    pub const REPORT_ALL_KEYS_AS_ESCAPE_CODES: Self = Self(8);
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+    pub fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & 15)
+    }
+    pub fn with(self, other: Self) -> Self {
+        Self((self.0 | other.0) & 15)
+    }
+}
+
+impl std::ops::BitOr for KeyboardEnhancementFlags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        self.with(other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardTarget {
+    Clipboard,
+    Primary,
+    Select,
+    Other(char),
+}
+
+impl ClipboardTarget {
+    fn code(self) -> char {
+        match self {
+            ClipboardTarget::Clipboard => 'c',
+            ClipboardTarget::Primary => 'p',
+            ClipboardTarget::Select => 's',
+            ClipboardTarget::Other(c) => c,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    MoveTo(u16, u16),
+    MoveToColumn(u16),
+    MoveToRow(u16),
+    MoveUp(u16),
+    MoveDown(u16),
+    MoveLeft(u16),
+    MoveRight(u16),
+    MoveToNextLine(u16),
+    MoveToPreviousLine(u16),
+    SavePosition,
+    RestorePosition,
+    Hide,
+    Show,
+    EnableBlinking,
+    DisableBlinking,
+    Clear(ClearType),
+    ScrollUp(u16),
+    ScrollDown(u16),
+    SetSize(u16, u16),
+    SetForegroundColor(Color),
+    SetBackgroundColor(Color),
+    SetUnderlineColor(Color),
+    SetColors(Colors),
+    SetAttribute(Attribute),
+    SetAttributes(Attributes),
+    SetStyle(ContentStyle),
+    ResetColor,
+    Print(String),
+    PrintStyled(StyledContent),
+    BeginSynchronizedUpdate,
+    EndSynchronizedUpdate,
+    EnterAlternateScreen,
+    LeaveAlternateScreen,
+    EnableMouseCapture,
+    DisableMouseCapture,
+    EnableBracketedPaste,
+    DisableBracketedPaste,
+    EnableFocusChange,
+    DisableFocusChange,
+    EnableLineWrap,
+    DisableLineWrap,
+    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags),
+    PopKeyboardEnhancementFlags,
+    SetTitle(String),
+    CopyToClipboard(String, ClipboardTarget),
+    EnableMouseCaptureSgr,
+    DisableMouseCaptureSgr,
+}
+
+fn queue_set_attributes(out: &mut Vec<u8>, attributes: Attributes) {
+    if attributes.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"\x1b[");
+    let mut first = true;
+    for attribute in ATTRIBUTES {
+        if attributes.contains(Attributes(attribute.bit())) {
+            if !first {
+                out.push(b';');
+            }
+            first = false;
+            out.extend_from_slice(attribute.sgr().as_bytes());
+        }
+    }
+    out.push(b'm');
+}
+
+fn queue_style(out: &mut Vec<u8>, style: Style) {
+    queue_set_attributes(out, style.attributes);
+    if let Some(fg) = style.fg {
+        queue_color(out, fg, 38);
+    }
+    if let Some(bg) = style.bg {
+        queue_color(out, bg, 48);
+    }
+    if let Some(color) = style.underline_color {
+        queue_color(out, color, 58);
+    }
+}
+
+fn queue_content_style(out: &mut Vec<u8>, style: ContentStyle) {
+    if let Some(bg) = style.background_color {
+        queue_color(out, bg, 48);
+    }
+    if let Some(fg) = style.foreground_color {
+        queue_color(out, fg, 38);
+    }
+    if let Some(color) = style.underline_color {
+        queue_color(out, color, 58);
+    }
+    queue_set_attributes(out, style.attributes);
+}
+
+fn push_csi_number(out: &mut Vec<u8>, prefix: &str, n: u16, suffix: u8) {
+    out.extend_from_slice(b"\x1b[");
+    out.extend_from_slice(prefix.as_bytes());
+    push_u32(out, n as u32);
+    out.push(suffix);
+}
+
+fn queue_clear(out: &mut Vec<u8>, kind: ClearType) {
+    out.extend_from_slice(match kind {
+        ClearType::All => b"\x1b[2J".as_slice(),
+        ClearType::Purge => b"\x1b[3J".as_slice(),
+        ClearType::FromCursorDown => b"\x1b[J".as_slice(),
+        ClearType::FromCursorUp => b"\x1b[1J".as_slice(),
+        ClearType::CurrentLine => b"\x1b[2K".as_slice(),
+        ClearType::UntilNewLine => b"\x1b[K".as_slice(),
+    });
+}
+
+fn queue_title(out: &mut Vec<u8>, title: &str) {
+    out.extend_from_slice(b"\x1b]0;");
+    let mut encoded = [0u8; 4];
+    for ch in title.chars() {
+        if ch == '\x1b' || ch == '\x07' {
+            continue;
+        }
+        out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+    }
+    out.push(0x07);
+}
+
+fn queue_osc52(out: &mut Vec<u8>, content: &str, target: ClipboardTarget) {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.extend_from_slice(b"\x1b]52;");
+    out.push(target.code() as u8);
+    out.push(b';');
+    let bytes = content.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let b0 = bytes[index];
+        let b1 = if index + 1 < bytes.len() { bytes[index + 1] } else { 0 };
+        let b2 = if index + 2 < bytes.len() { bytes[index + 2] } else { 0 };
+        out.push(BASE64[(b0 >> 2) as usize]);
+        out.push(BASE64[(((b0 & 3) << 4) | (b1 >> 4)) as usize]);
+        if index + 1 < bytes.len() {
+            out.push(BASE64[(((b1 & 15) << 2) | (b2 >> 6)) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        if index + 2 < bytes.len() {
+            out.push(BASE64[(b2 & 63) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        index += 3;
+    }
+    out.push(0x07);
+}
+
+/// Append one ANSI command to a byte buffer (equivalent to crossterm's `queue!`).
+pub fn queue(out: &mut Vec<u8>, command: &Command) {
+    match command {
+        Command::MoveTo(x, y) => {
+            out.extend_from_slice(b"\x1b[");
+            push_u32(out, *y as u32 + 1);
+            out.push(b';');
+            push_u32(out, *x as u32 + 1);
+            out.push(b'H');
+        }
+        Command::MoveToColumn(x) => {
+            out.extend_from_slice(b"\x1b[");
+            push_u32(out, *x as u32 + 1);
+            out.push(b'G');
+        }
+        Command::MoveToRow(y) => {
+            out.extend_from_slice(b"\x1b[");
+            push_u32(out, *y as u32 + 1);
+            out.push(b'd');
+        }
+        Command::MoveUp(n) => push_csi_number(out, "", *n, b'A'),
+        Command::MoveDown(n) => push_csi_number(out, "", *n, b'B'),
+        Command::MoveRight(n) => push_csi_number(out, "", *n, b'C'),
+        Command::MoveLeft(n) => push_csi_number(out, "", *n, b'D'),
+        Command::MoveToNextLine(n) => push_csi_number(out, "", *n, b'E'),
+        Command::MoveToPreviousLine(n) => push_csi_number(out, "", *n, b'F'),
+        Command::SavePosition => out.extend_from_slice(b"\x1b7"),
+        Command::RestorePosition => out.extend_from_slice(b"\x1b8"),
+        Command::Hide => out.extend_from_slice(b"\x1b[?25l"),
+        Command::Show => out.extend_from_slice(b"\x1b[?25h"),
+        Command::EnableBlinking => out.extend_from_slice(b"\x1b[?12h"),
+        Command::DisableBlinking => out.extend_from_slice(b"\x1b[?12l"),
+        Command::Clear(kind) => queue_clear(out, *kind),
+        Command::ScrollUp(n) => {
+            if *n != 0 {
+                push_csi_number(out, "", *n, b'S');
+            }
+        }
+        Command::ScrollDown(n) => {
+            if *n != 0 {
+                push_csi_number(out, "", *n, b'T');
+            }
+        }
+        Command::SetSize(columns, rows) => {
+            out.extend_from_slice(b"\x1b[8;");
+            push_u32(out, *rows as u32);
+            out.push(b';');
+            push_u32(out, *columns as u32);
+            out.push(b't');
+        }
+        Command::SetForegroundColor(color) => queue_color(out, *color, 38),
+        Command::SetBackgroundColor(color) => queue_color(out, *color, 48),
+        Command::SetUnderlineColor(color) => queue_color(out, *color, 58),
+        Command::SetColors(colors) => queue_colors(out, colors.foreground, colors.background),
+        Command::SetAttribute(attribute) => {
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(attribute.sgr().as_bytes());
+            out.push(b'm');
+        }
+        Command::SetAttributes(attributes) => queue_set_attributes(out, *attributes),
+        Command::SetStyle(style) => queue_content_style(out, *style),
+        Command::ResetColor => out.extend_from_slice(b"\x1b[39;49m"),
+        Command::Print(value) => out.extend_from_slice(value.as_bytes()),
+        Command::PrintStyled(content) => {
+            queue_style(out, content.style);
+            out.extend_from_slice(content.text.as_bytes());
+            out.extend_from_slice(b"\x1b[0m");
+        }
+        Command::BeginSynchronizedUpdate => out.extend_from_slice(b"\x1b[?2026h"),
+        Command::EndSynchronizedUpdate => out.extend_from_slice(b"\x1b[?2026l"),
+        Command::EnterAlternateScreen => out.extend_from_slice(b"\x1b[?1049h"),
+        Command::LeaveAlternateScreen => out.extend_from_slice(b"\x1b[?1049l"),
+        Command::EnableMouseCapture => {
+            out.extend_from_slice(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
+        }
+        Command::DisableMouseCapture => {
+            out.extend_from_slice(b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+        }
+        Command::EnableBracketedPaste => out.extend_from_slice(b"\x1b[?2004h"),
+        Command::DisableBracketedPaste => out.extend_from_slice(b"\x1b[?2004l"),
+        Command::EnableFocusChange => out.extend_from_slice(b"\x1b[?1004h"),
+        Command::DisableFocusChange => out.extend_from_slice(b"\x1b[?1004l"),
+        Command::EnableLineWrap => out.extend_from_slice(b"\x1b[?7h"),
+        Command::DisableLineWrap => out.extend_from_slice(b"\x1b[?7l"),
+        Command::PushKeyboardEnhancementFlags(flags) => {
+            out.extend_from_slice(b"\x1b[>");
+            push_u32(out, flags.bits() as u32);
+            out.push(b'u');
+        }
+        Command::PopKeyboardEnhancementFlags => out.extend_from_slice(b"\x1b[<u"),
+        Command::SetTitle(title) => queue_title(out, title),
+        Command::CopyToClipboard(content, target) => queue_osc52(out, content, *target),
+        Command::EnableMouseCaptureSgr => out.extend_from_slice(b"\x1b[?1006h"),
+        Command::DisableMouseCaptureSgr => out.extend_from_slice(b"\x1b[?1006l"),
+    }
+}
+
+/// Encode a batch of commands once and write it to stdout in one syscall loop.
+pub fn execute(commands: &[Command]) -> io::Result<()> {
+    let mut buffer = Vec::new();
+    for command in commands {
+        queue(&mut buffer, command);
+    }
+    write_all_fd(STDOUT, &buffer)
+}
+
+/// Write an already-queued buffer to stdout.
+pub fn flush(buffer: &[u8]) -> io::Result<()> {
+    write_all_fd(STDOUT, buffer)
+}
+
+/// Query the cursor position as 0-based `(column, row)` via `CSI 6n`.
+///
+/// The terminal must be in raw mode (use [`RawMode`]); call this before
+/// creating an [`EventReader`] so the response is not consumed by it.
+pub fn cursor_position() -> io::Result<(u16, u16)> {
+    write_all_fd(STDOUT, b"\x1b[6n")?;
+    let mut response: Vec<u8> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some((column, row)) = parse_cursor_response(&response) {
+            return Ok((column, row));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(ErrorKind::TimedOut, "no cursor position response"));
+        }
+        let remaining = deadline.duration_since(now).as_millis().min(100) as u32;
+        let mut fds = [0u8; 8];
+        put_poll_fd(&mut fds, 0, STDIN as i32, POLLIN);
+        let polled = linux::poll(&mut fds, 1, remaining);
+        if polled < 0 {
+            let errno = (-polled) as i32;
+            if errno == EINTR {
+                continue;
+            }
+            return Err(errno_error(errno));
+        }
+        if polled == 0 {
+            continue;
+        }
+        let mut chunk = [0u8; 64];
+        let result = linux::read(STDIN, &mut chunk);
+        if result < 0 {
+            let errno = (-result) as i32;
+            if errno == EINTR || errno == EAGAIN {
+                continue;
+            }
+            return Err(errno_error(errno));
+        }
+        if result == 0 {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "terminal input closed"));
+        }
+        response.extend_from_slice(&chunk[..result as usize]);
+        if response.len() > 256 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "malformed cursor response"));
+        }
+    }
+}
+
+fn parse_cursor_response(bytes: &[u8]) -> Option<(u16, u16)> {
+    let mut index = 0usize;
+    while index + 2 < bytes.len() {
+        if bytes[index] == 27 && bytes[index + 1] == b'[' {
+            let mut cursor = index + 2;
+            let (row, after_row) = parse_uint(bytes, cursor)?;
+            if after_row < bytes.len() && bytes[after_row] == b';' {
+                let (column, after_col) = parse_uint(bytes, after_row + 1)?;
+                if after_col < bytes.len() && bytes[after_col] == b'R' {
+                    return Some((
+                        column.saturating_sub(1).min(u16::MAX as u32) as u16,
+                        row.saturating_sub(1).min(u16::MAX as u32) as u16,
+                    ));
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+// ── Event types ─────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyModifiers(u8);
+
+impl KeyModifiers {
+    pub const NONE: Self = Self(0);
+    pub const SHIFT: Self = Self(1);
+    pub const CONTROL: Self = Self(2);
+    pub const ALT: Self = Self(4);
+    pub const SUPER: Self = Self(8);
+    pub const HYPER: Self = Self(16);
+    pub const META: Self = Self(32);
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+    pub fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+    pub fn with(self, other: Self) -> Self {
+        Self((self.0 | other.0) & 63)
+    }
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for KeyModifiers {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        self.with(other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyEventState(u8);
+
+impl KeyEventState {
+    pub const NONE: Self = Self(0);
+    pub const KEYPAD: Self = Self(1);
+    pub const CAPS_LOCK: Self = Self(2);
+    pub const NUM_LOCK: Self = Self(4);
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+    pub fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKeyCode {
+    Play,
+    Pause,
+    PlayPause,
+    Reverse,
+    Stop,
+    FastForward,
+    Rewind,
+    TrackNext,
+    TrackPrevious,
+    Record,
+    LowerVolume,
+    RaiseVolume,
+    MuteVolume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModifierKeyCode {
+    LeftShift,
+    LeftControl,
+    LeftAlt,
+    LeftSuper,
+    LeftHyper,
+    LeftMeta,
+    RightShift,
+    RightControl,
+    RightAlt,
+    RightSuper,
+    RightHyper,
+    RightMeta,
+    IsoLevel3Shift,
+    IsoLevel5Shift,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCode {
+    Backspace,
+    Enter,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+    Delete,
+    Insert,
+    F(u8),
+    Char(char),
+    Null,
+    Esc,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+    KeypadBegin,
+    Media(MediaKeyCode),
+    Modifier(ModifierKeyCode),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEventKind {
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub modifiers: KeyModifiers,
+    pub kind: KeyEventKind,
+    pub state: KeyEventState,
+}
+
+impl KeyEvent {
+    pub fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+    pub fn new_with_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind, state: KeyEventState) -> Self {
+        KeyEvent {
+            code,
+            modifiers,
+            kind,
+            state,
+        }
+    }
+    pub fn new_with_kind_and_state(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind, state: KeyEventState) -> Self {
+        KeyEvent::new_with_kind(code, modifiers, kind, state)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+    Moved,
+    ScrollDown,
+    ScrollUp,
+    ScrollLeft,
+    ScrollRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    pub column: u16,
+    pub row: u16,
+    pub modifiers: KeyModifiers,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Resize(u16, u16),
+    FocusGained,
+    FocusLost,
+    Paste(String),
+}
+
+impl Event {
+    /// True only for a key press (not repeat, release, or non-key events).
+    pub fn is_key_press(&self) -> bool {
+        match self {
+            Event::Key(key) => key.kind == KeyEventKind::Press,
+            _ => false,
+        }
+    }
+}
+
+// ── Input parser ────────────────────────────────────────────────────────────
+
+enum Parsed {
+    Event(Event, usize),
+    PasteStart(usize),
+    Incomplete,
+    Invalid(usize),
+}
+
+fn parse_uint(bytes: &[u8], mut index: usize) -> Option<(u32, usize)> {
+    if index >= bytes.len() {
+        return None;
+    }
+    let mut value = 0u32;
+    let mut digits = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            break;
+        }
+        value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
+        index += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some((value, index))
+    }
+}
+
+fn parse_groups(body: &[u8]) -> Vec<Vec<u32>> {
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut group: Vec<u32> = Vec::new();
+    let mut value = 0u32;
+    let mut has_digit = false;
+    for &byte in body {
+        if byte >= b'0' && byte <= b'9' {
+            value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
+            has_digit = true;
+        } else if byte == b':' {
+            group.push(if has_digit { value } else { 0 });
+            value = 0;
+            has_digit = false;
+        } else if byte == b';' {
+            group.push(if has_digit { value } else { 0 });
+            groups.push(group);
+            group = Vec::new();
+            value = 0;
+            has_digit = false;
+        }
+    }
+    if has_digit || !group.is_empty() {
+        group.push(if has_digit { value } else { 0 });
+        groups.push(group);
+    }
+    groups
+}
+
+fn parse_csv(body: &[u8]) -> Vec<u32> {
+    let mut values: Vec<u32> = Vec::new();
+    let mut value = 0u32;
+    let mut has_digit = false;
+    for &byte in body {
+        if byte >= b'0' && byte <= b'9' {
+            value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
+            has_digit = true;
+        } else if byte == b';' {
+            values.push(if has_digit { value } else { 0 });
+            value = 0;
+            has_digit = false;
+        }
+    }
+    values.push(if has_digit { value } else { 0 });
+    values
+}
+
+fn modifiers_and_state(mask: u32) -> (KeyModifiers, KeyEventState) {
+    let mut modifiers = KeyModifiers::NONE;
+    if mask & 1 != 0 {
+        modifiers = modifiers | KeyModifiers::SHIFT;
+    }
+    if mask & 2 != 0 {
+        modifiers = modifiers | KeyModifiers::ALT;
+    }
+    if mask & 4 != 0 {
+        modifiers = modifiers | KeyModifiers::CONTROL;
+    }
+    if mask & 8 != 0 {
+        modifiers = modifiers | KeyModifiers::SUPER;
+    }
+    if mask & 16 != 0 {
+        modifiers = modifiers | KeyModifiers::HYPER;
+    }
+    if mask & 32 != 0 {
+        modifiers = modifiers | KeyModifiers::META;
+    }
+    let mut state = KeyEventState::NONE;
+    if mask & 64 != 0 {
+        state = KeyEventState(64);
+    }
+    if mask & 128 != 0 {
+        state = KeyEventState(state.bits() | KeyEventState::NUM_LOCK.bits());
+    }
+    if mask & 64 != 0 {
+        state = KeyEventState(state.bits() | KeyEventState::CAPS_LOCK.bits());
+    }
+    (modifiers, state)
+}
+
+fn legacy_modifiers(param: u32) -> KeyModifiers {
+    if param <= 1 {
+        KeyModifiers::NONE
+    } else {
+        modifiers_and_state(param - 1).0
+    }
+}
+
+fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let first = bytes[0];
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
+    let (len, mut codepoint) = if first & 0xe0 == 0xc0 {
+        (2usize, (first & 0x1f) as u32)
+    } else if first & 0xf0 == 0xe0 {
+        (3usize, (first & 0x0f) as u32)
+    } else if first & 0xf8 == 0xf0 {
+        (4usize, (first & 0x07) as u32)
+    } else {
+        return None;
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    for index in 1..len {
+        let byte = bytes[index];
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        codepoint = (codepoint << 6) | ((byte & 0x3f) as u32);
+    }
+    match char::from_u32(codepoint) {
+        Some(ch) => Some((ch, len)),
+        None => None,
+    }
+}
+
+fn control_event(byte: u8) -> Option<KeyEvent> {
+    match byte {
+        0 => Some(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+        9 => Some(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        10 => {
+            if is_raw_mode_enabled() {
+                Some(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            } else {
+                Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            }
+        }
+        13 => Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        127 => Some(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+        1..=26 => {
+            let letter = (b'a' + byte - 1) as char;
+            Some(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL))
+        }
+        28..=31 => {
+            let digit = (b'4' + byte - 28) as char;
+            Some(KeyEvent::new(KeyCode::Char(digit), KeyModifiers::CONTROL))
+        }
+        _ => None,
+    }
+}
+
+fn plain_char_event(ch: char, modifiers: KeyModifiers) -> KeyEvent {
+    let modifiers = if ch.is_uppercase() {
+        modifiers | KeyModifiers::SHIFT
+    } else {
+        modifiers
+    };
+    KeyEvent::new(KeyCode::Char(ch), modifiers)
+}
+
+fn event_kind(code: u32) -> KeyEventKind {
+    match code {
+        2 => KeyEventKind::Repeat,
+        3 => KeyEventKind::Release,
+        _ => KeyEventKind::Press,
+    }
+}
+
+fn modifier_group(groups: &[Vec<u32>]) -> (KeyModifiers, KeyEventKind, KeyEventState) {
+    let param = if groups.len() > 1 && !groups[1].is_empty() {
+        groups[1][0]
+    } else {
+        1
+    };
+    let kind_code = if groups.len() > 1 && groups[1].len() > 1 {
+        groups[1][1]
+    } else {
+        1
+    };
+    let (modifiers, state) = modifiers_and_state(param.saturating_sub(1));
+    (modifiers, event_kind(kind_code), state)
+}
+
+fn key_from_function(number: u32) -> Option<KeyCode> {
+    if number >= 1 && number <= 35 {
+        Some(KeyCode::F(number as u8))
+    } else {
+        None
+    }
+}
+
+fn key_from_kitty_functional(codepoint: u32) -> Option<KeyCode> {
+    match codepoint {
+        57344 => Some(KeyCode::Esc),
+        57345 => Some(KeyCode::Enter),
+        57346 => Some(KeyCode::Tab),
+        57347 => Some(KeyCode::Backspace),
+        57348 => Some(KeyCode::Insert),
+        57349 => Some(KeyCode::Delete),
+        57350 => Some(KeyCode::Left),
+        57351 => Some(KeyCode::Right),
+        57352 => Some(KeyCode::Up),
+        57353 => Some(KeyCode::Down),
+        57354 => Some(KeyCode::PageUp),
+        57355 => Some(KeyCode::PageDown),
+        57356 => Some(KeyCode::Home),
+        57357 => Some(KeyCode::End),
+        57358 => Some(KeyCode::CapsLock),
+        57359 => Some(KeyCode::ScrollLock),
+        57360 => Some(KeyCode::NumLock),
+        57361 => Some(KeyCode::PrintScreen),
+        57362 => Some(KeyCode::Pause),
+        57363 => Some(KeyCode::Menu),
+        57364..=57398 => Some(KeyCode::F((codepoint - 57363) as u8)),
+        57399..=57408 => Some(KeyCode::Char((b'0' + (codepoint - 57399) as u8) as char)),
+        57409 => Some(KeyCode::Char('.')),
+        57410 => Some(KeyCode::Char('/')),
+        57411 => Some(KeyCode::Char('*')),
+        57412 => Some(KeyCode::Char('-')),
+        57413 => Some(KeyCode::Char('+')),
+        57414 => Some(KeyCode::Enter),
+        57415 => Some(KeyCode::Char('=')),
+        57416 => Some(KeyCode::Char(',')),
+        57417 => Some(KeyCode::Left),
+        57418 => Some(KeyCode::Right),
+        57419 => Some(KeyCode::Up),
+        57420 => Some(KeyCode::Down),
+        57421 => Some(KeyCode::PageUp),
+        57422 => Some(KeyCode::PageDown),
+        57423 => Some(KeyCode::Home),
+        57424 => Some(KeyCode::End),
+        57425 => Some(KeyCode::Insert),
+        57426 => Some(KeyCode::Delete),
+        57427 => Some(KeyCode::KeypadBegin),
+        57428 => Some(KeyCode::Media(MediaKeyCode::Play)),
+        57429 => Some(KeyCode::Media(MediaKeyCode::Pause)),
+        57430 => Some(KeyCode::Media(MediaKeyCode::PlayPause)),
+        57431 => Some(KeyCode::Media(MediaKeyCode::Reverse)),
+        57432 => Some(KeyCode::Media(MediaKeyCode::Stop)),
+        57433 => Some(KeyCode::Media(MediaKeyCode::FastForward)),
+        57434 => Some(KeyCode::Media(MediaKeyCode::Rewind)),
+        57435 => Some(KeyCode::Media(MediaKeyCode::TrackNext)),
+        57436 => Some(KeyCode::Media(MediaKeyCode::TrackPrevious)),
+        57437 => Some(KeyCode::Media(MediaKeyCode::Record)),
+        57438 => Some(KeyCode::Media(MediaKeyCode::LowerVolume)),
+        57439 => Some(KeyCode::Media(MediaKeyCode::RaiseVolume)),
+        57440 => Some(KeyCode::Media(MediaKeyCode::MuteVolume)),
+        57441 => Some(KeyCode::Modifier(ModifierKeyCode::LeftShift)),
+        57442 => Some(KeyCode::Modifier(ModifierKeyCode::LeftControl)),
+        57443 => Some(KeyCode::Modifier(ModifierKeyCode::LeftAlt)),
+        57444 => Some(KeyCode::Modifier(ModifierKeyCode::LeftSuper)),
+        57445 => Some(KeyCode::Modifier(ModifierKeyCode::LeftHyper)),
+        57446 => Some(KeyCode::Modifier(ModifierKeyCode::LeftMeta)),
+        57447 => Some(KeyCode::Modifier(ModifierKeyCode::RightShift)),
+        57448 => Some(KeyCode::Modifier(ModifierKeyCode::RightControl)),
+        57449 => Some(KeyCode::Modifier(ModifierKeyCode::RightAlt)),
+        57450 => Some(KeyCode::Modifier(ModifierKeyCode::RightSuper)),
+        57451 => Some(KeyCode::Modifier(ModifierKeyCode::RightHyper)),
+        57452 => Some(KeyCode::Modifier(ModifierKeyCode::RightMeta)),
+        57453 => Some(KeyCode::Modifier(ModifierKeyCode::IsoLevel3Shift)),
+        57454 => Some(KeyCode::Modifier(ModifierKeyCode::IsoLevel5Shift)),
+        _ => None,
+    }
+}
+
+fn mouse_modifiers(bits: u32) -> KeyModifiers {
+    let mut modifiers = KeyModifiers::NONE;
+    if bits & 4 != 0 {
+        modifiers = modifiers | KeyModifiers::SHIFT;
+    }
+    if bits & 8 != 0 {
+        modifiers = modifiers | KeyModifiers::ALT;
+    }
+    if bits & 16 != 0 {
+        modifiers = modifiers | KeyModifiers::CONTROL;
+    }
+    modifiers
+}
+
+fn mouse_button_from_code(code: u32) -> Option<MouseButton> {
+    match code {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Middle),
+        2 => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+fn mouse_event(code: u32, column: u16, row: u16, final_byte: u8) -> Option<Event> {
+    let modifiers = mouse_modifiers(code);
+    let button_number = (code & 3) | ((code & 0xc0) >> 4);
+    let dragging = code & 0x20 != 0;
+    let mut kind = match (button_number, dragging) {
+        (0, false) => MouseEventKind::Down(MouseButton::Left),
+        (1, false) => MouseEventKind::Down(MouseButton::Middle),
+        (2, false) => MouseEventKind::Down(MouseButton::Right),
+        (0, true) => MouseEventKind::Drag(MouseButton::Left),
+        (1, true) => MouseEventKind::Drag(MouseButton::Middle),
+        (2, true) => MouseEventKind::Drag(MouseButton::Right),
+        (3, false) => MouseEventKind::Up(MouseButton::Left),
+        (3, true) | (4, true) | (5, true) => MouseEventKind::Moved,
+        (4, false) => MouseEventKind::ScrollUp,
+        (5, false) => MouseEventKind::ScrollDown,
+        (6, false) => MouseEventKind::ScrollLeft,
+        (7, false) => MouseEventKind::ScrollRight,
+        _ => return None,
+    };
+    if final_byte == b'm' {
+        if let MouseEventKind::Down(button) = kind {
+            kind = MouseEventKind::Up(button);
+        }
+    }
+    Some(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    }))
+}
+
+fn parse_sgr_mouse(body: &[u8], final_byte: u8, consumed: usize) -> Parsed {
+    let values = parse_csv(&body[1..]);
+    if values.len() < 3 {
+        return Parsed::Invalid(consumed);
+    }
+    let column = values[1].saturating_sub(1).min(u16::MAX as u32) as u16;
+    let row = values[2].saturating_sub(1).min(u16::MAX as u32) as u16;
+    match mouse_event(values[0], column, row, final_byte) {
+        Some(event) => Parsed::Event(event, consumed),
+        None => Parsed::Invalid(consumed),
+    }
+}
+
+fn parse_rxvt_mouse(body: &[u8], consumed: usize) -> Parsed {
+    let values = parse_csv(body);
+    if values.len() < 3 || values[0] < 32 {
+        return Parsed::Invalid(consumed);
+    }
+    let column = values[1].saturating_sub(1).min(u16::MAX as u32) as u16;
+    let row = values[2].saturating_sub(1).min(u16::MAX as u32) as u16;
+    match mouse_event(values[0] - 32, column, row, b'M') {
+        Some(event) => Parsed::Event(event, consumed),
+        None => Parsed::Invalid(consumed),
+    }
+}
+
+fn parse_x10_mouse(input: &[u8], final_index: usize) -> Parsed {
+    if input.len() < final_index + 4 {
+        return Parsed::Incomplete;
+    }
+    if input[final_index + 1] < 32 {
+        return Parsed::Invalid(final_index + 4);
+    }
+    let code = (input[final_index + 1] - 32) as u32;
+    let column = input[final_index + 2].saturating_sub(32).saturating_sub(1) as u16;
+    let row = input[final_index + 3].saturating_sub(32).saturating_sub(1) as u16;
+    match mouse_event(code, column, row, b'M') {
+        Some(event) => Parsed::Event(event, final_index + 4),
+        None => Parsed::Invalid(final_index + 4),
+    }
+}
+
+fn parse_kitty_key(body: &[u8], consumed: usize) -> Parsed {
+    let groups = parse_groups(body);
+    if groups.is_empty() || groups[0].is_empty() {
+        return Parsed::Invalid(consumed);
+    }
+    let codepoint = groups[0][0];
+    let (mut modifiers, kind, mut state) = modifier_group(&groups);
+    let mut code = match key_from_kitty_functional(codepoint) {
+        Some(key) => key,
+        None => match char::from_u32(codepoint) {
+            Some(ch) => match ch {
+                '\x1b' => KeyCode::Esc,
+                '\r' => KeyCode::Enter,
+                '\n' if !is_raw_mode_enabled() => KeyCode::Enter,
+                '\t' => {
+                    if modifiers.contains(KeyModifiers::SHIFT) {
+                        KeyCode::BackTab
+                    } else {
+                        KeyCode::Tab
+                    }
+                }
+                '\x7f' => KeyCode::Backspace,
+                _ => KeyCode::Char(ch),
+            },
+            None => return Parsed::Invalid(consumed),
+        },
+    };
+    if codepoint >= 57399 && codepoint <= 57427 {
+        state = KeyEventState(state.bits() | KeyEventState::KEYPAD.bits());
+    }
+    if let KeyCode::Modifier(modifier_key) = code {
+        let added = match modifier_key {
+            ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt => KeyModifiers::ALT,
+            ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl => KeyModifiers::CONTROL,
+            ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => KeyModifiers::SHIFT,
+            ModifierKeyCode::LeftSuper | ModifierKeyCode::RightSuper => KeyModifiers::SUPER,
+            ModifierKeyCode::LeftHyper | ModifierKeyCode::RightHyper => KeyModifiers::HYPER,
+            ModifierKeyCode::LeftMeta | ModifierKeyCode::RightMeta => KeyModifiers::META,
+            _ => KeyModifiers::NONE,
+        };
+        modifiers = modifiers | added;
+    }
+    if modifiers.contains(KeyModifiers::SHIFT) && groups[0].len() > 1 {
+        if let Some(shifted) = char::from_u32(groups[0][1]) {
+            code = KeyCode::Char(shifted);
+            modifiers = modifiers.without(KeyModifiers::SHIFT);
+        }
+    }
+    Parsed::Event(
+        Event::Key(KeyEvent::new_with_kind(code, modifiers, kind, state)),
+        consumed,
+    )
+}
+
+fn parse_tilde(body: &[u8], consumed: usize) -> Parsed {
+    let groups = parse_groups(body);
+    if groups.is_empty() || groups[0].is_empty() {
+        return Parsed::Invalid(consumed);
+    }
+    let number = groups[0][0];
+    if number == 200 {
+        return Parsed::PasteStart(consumed);
+    }
+    if number == 201 {
+        return Parsed::Invalid(consumed);
+    }
+    let (modifiers, kind, state) = modifier_group(&groups);
+    // modifyOtherKeys: CSI 27 ; modifiers ; codepoint ~
+    if number == 27 && groups.len() >= 3 && !groups[2].is_empty() {
+        return match char::from_u32(groups[2][0]) {
+            Some(ch) => Parsed::Event(
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char(ch),
+                    modifiers,
+                    kind,
+                    state,
+                )),
+                consumed,
+            ),
+            None => Parsed::Invalid(consumed),
+        };
+    }
+    let code = match number {
+        1 | 7 => Some(KeyCode::Home),
+        2 => Some(KeyCode::Insert),
+        3 => Some(KeyCode::Delete),
+        4 | 8 => Some(KeyCode::End),
+        5 => Some(KeyCode::PageUp),
+        6 => Some(KeyCode::PageDown),
+        11..=15 => key_from_function(number - 10),
+        17..=21 => key_from_function(number - 11),
+        23..=26 => key_from_function(number - 12),
+        28..=29 => key_from_function(number - 13),
+        31..=34 => key_from_function(number - 14),
+        _ => None,
+    };
+    match code {
+        Some(key) => Parsed::Event(
+            Event::Key(KeyEvent::new_with_kind(key, modifiers, kind, state)),
+            consumed,
+        ),
+        None => Parsed::Invalid(consumed),
+    }
+}
+
+fn parse_letter_csi(body: &[u8], final_byte: u8, consumed: usize) -> Parsed {
+    let groups = parse_groups(body);
+    let (modifiers, kind, state) = modifier_group(&groups);
+    let modifier_param = if groups.len() > 1 && !groups[1].is_empty() {
+        groups[1][0]
+    } else if groups.len() == 1 && !groups[0].is_empty() {
+        groups[0][0]
+    } else {
+        1
+    };
+    let (_, legacy_state) = modifiers_and_state(modifier_param.saturating_sub(1));
+    let modifiers = legacy_modifiers(modifier_param);
+    let kind = if groups.len() > 1 {
+        kind
+    } else {
+        KeyEventKind::Press
+    };
+    let state = if groups.len() > 1 {
+        state
+    } else {
+        legacy_state
+    };
+    if final_byte == b'Z' {
+        return Parsed::Event(
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::BackTab,
+                modifiers | KeyModifiers::SHIFT,
+                kind,
+                state,
+            )),
+            consumed,
+        );
+    }
+    let code = match final_byte {
+        b'A' => Some(KeyCode::Up),
+        b'B' => Some(KeyCode::Down),
+        b'C' => Some(KeyCode::Right),
+        b'D' => Some(KeyCode::Left),
+        b'H' => Some(KeyCode::Home),
+        b'F' => Some(KeyCode::End),
+        b'P' => Some(KeyCode::F(1)),
+        b'Q' => Some(KeyCode::F(2)),
+        b'R' => Some(KeyCode::F(3)),
+        b'S' => Some(KeyCode::F(4)),
+        _ => None,
+    };
+    match code {
+        Some(key) => Parsed::Event(
+            Event::Key(KeyEvent::new_with_kind(key, modifiers, kind, state)),
+            consumed,
+        ),
+        None => Parsed::Invalid(consumed),
+    }
+}
+
+fn is_cursor_response_body(body: &[u8]) -> bool {
+    let mut semicolons = 0usize;
+    for &byte in body {
+        if byte == b';' {
+            semicolons += 1;
+        } else if byte < b'0' || byte > b'9' {
+            return false;
+        }
+    }
+    semicolons == 1
+}
+
+fn parse_csi(input: &[u8], final_index: usize) -> Parsed {
+    let final_byte = input[final_index];
+    let body = &input[2..final_index];
+    let consumed = final_index + 1;
+    if final_byte == b'M' && body.is_empty() {
+        return parse_x10_mouse(input, final_index);
+    }
+    if final_byte == b'M' && !body.is_empty() && body[0] != b'<' {
+        return parse_rxvt_mouse(body, consumed);
+    }
+    if final_byte == b'~' {
+        return parse_tilde(body, consumed);
+    }
+    if !body.is_empty() && body[0] == b'<' && (final_byte == b'M' || final_byte == b'm') {
+        return parse_sgr_mouse(body, final_byte, consumed);
+    }
+    if body == b"[" && final_byte >= b'A' && final_byte <= b'E' {
+        return Parsed::Event(
+            Event::Key(KeyEvent::new(
+                KeyCode::F((1 + final_byte - b'A') as u8),
+                KeyModifiers::NONE,
+            )),
+            consumed,
+        );
+    }
+    if final_byte == b'R' && is_cursor_response_body(body) {
+        // Cursor position report consumed by cursor_position(), not a key.
+        return Parsed::Invalid(consumed);
+    }
+    if body.is_empty() && final_byte == b'I' {
+        return Parsed::Event(Event::FocusGained, consumed);
+    }
+    if body.is_empty() && final_byte == b'O' {
+        return Parsed::Event(Event::FocusLost, consumed);
+    }
+    if !body.is_empty() && (body[0] == b'?' || body[0] == b'>' || body[0] == b'!') {
+        return Parsed::Invalid(consumed);
+    }
+    if final_byte == b'u' {
+        return parse_kitty_key(body, consumed);
+    }
+    parse_letter_csi(body, final_byte, consumed)
+}
+
+fn parse_ss3(input: &[u8]) -> Parsed {
+    if input.len() < 3 {
+        return Parsed::Incomplete;
+    }
+    let code = match input[2] {
+        b'A' => Some(KeyCode::Up),
+        b'B' => Some(KeyCode::Down),
+        b'C' => Some(KeyCode::Right),
+        b'D' => Some(KeyCode::Left),
+        b'H' => Some(KeyCode::Home),
+        b'F' => Some(KeyCode::End),
+        b'P' => Some(KeyCode::F(1)),
+        b'Q' => Some(KeyCode::F(2)),
+        b'R' => Some(KeyCode::F(3)),
+        b'S' => Some(KeyCode::F(4)),
+        b'M' => Some(KeyCode::Enter),
+        _ => None,
+    };
+    match code {
+        Some(key) => Parsed::Event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)), 3),
+        None => Parsed::Invalid(3),
+    }
+}
+
+fn parse_alt(input: &[u8]) -> Parsed {
+    if input.len() < 2 {
+        return Parsed::Incomplete;
+    }
+    let second = input[1];
+    if second == b'[' || second == b'O' {
+        return if second == b'[' {
+            let mut index = 2usize;
+            while index < input.len() {
+                let byte = input[index];
+                if index == 2 && byte == b'[' {
+                    index += 1;
+                    continue;
+                }
+                if byte >= 0x40 && byte <= 0x7e {
+                    return parse_csi(input, index);
+                }
+                index += 1;
+                if index > 64 {
+                    return Parsed::Invalid(2);
+                }
+            }
+            Parsed::Incomplete
+        } else {
+            parse_ss3(input)
+        };
+    }
+    if second == 27 {
+        return Parsed::Event(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            1,
+        );
+    }
+    if second < 32 {
+        return match control_event(second) {
+            Some(mut event) => {
+                event.modifiers = event.modifiers | KeyModifiers::ALT;
+                Parsed::Event(Event::Key(event), 2)
+            }
+            None => Parsed::Invalid(2),
+        };
+    }
+    match decode_utf8(&input[1..]) {
+        Some((ch, len)) => Parsed::Event(
+            Event::Key(plain_char_event(ch, KeyModifiers::ALT)),
+            len + 1,
+        ),
+        None => {
+            if second < 0x80 {
+                Parsed::Event(
+                    Event::Key(plain_char_event(second as char, KeyModifiers::ALT)),
+                    2,
+                )
+            } else {
+                Parsed::Incomplete
+            }
+        }
+    }
+}
+
+fn parse_one(input: &[u8]) -> Parsed {
+    if input.is_empty() {
+        return Parsed::Incomplete;
+    }
+    let first = input[0];
+    if first == 27 {
+        if input.len() == 1 {
+            return Parsed::Incomplete;
+        }
+        return parse_alt(input);
+    }
+    if first < 32 || first == 127 {
+        return match control_event(first) {
+            Some(event) => Parsed::Event(Event::Key(event), 1),
+            None => Parsed::Invalid(1),
+        };
+    }
+    if first < 0x80 {
+        return Parsed::Event(
+            Event::Key(plain_char_event(first as char, KeyModifiers::NONE)),
+            1,
+        );
+    }
+    match decode_utf8(input) {
+        Some((ch, len)) => Parsed::Event(
+            Event::Key(plain_char_event(ch, KeyModifiers::NONE)),
+            len,
+        ),
+        None => {
+            if input.len() >= 4 {
+                Parsed::Invalid(1)
+            } else {
+                Parsed::Incomplete
+            }
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let mut index = 0usize;
+    while index + needle.len() <= haystack.len() {
+        let mut matched = true;
+        for offset in 0..needle.len() {
+            if haystack[index + offset] != needle[offset] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+// ── Event reader ────────────────────────────────────────────────────────────
+
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Buffered, non-blocking-capable terminal event reader.
+///
+/// Creates a SIGWINCH signalfd, so construct it before starting threads and
+/// enable raw mode before reading keys. `poll`/`read` mirror crossterm's
+/// `event::poll`/`event::read` while keeping all state in this value.
+pub struct EventReader {
+    buffer: Vec<u8>,
+    pending: VecDeque<Event>,
+    signals: Option<Signals>,
+    signal_fd: i32,
+    in_paste: bool,
+    paste: Vec<u8>,
+}
+
+impl EventReader {
+    pub fn new() -> io::Result<Self> {
+        let signals = Signals::new(&[Signal::WindowChange]).ok();
+        let signal_fd = match &signals {
+            Some(value) => value.as_raw_fd(),
+            None => -1,
+        };
+        Ok(EventReader {
+            buffer: Vec::new(),
+            pending: VecDeque::new(),
+            signals,
+            signal_fd,
+            in_paste: false,
+            paste: Vec::new(),
+        })
+    }
+
+    fn take_buffer(&mut self, count: usize) {
+        if count >= self.buffer.len() {
+            self.buffer.clear();
+        } else {
+            self.buffer.drain(..count);
+        }
+    }
+
+    fn pump_paste(&mut self) {
+        match find_subslice(&self.buffer, PASTE_END) {
+            Some(position) => {
+                self.paste.extend_from_slice(&self.buffer[..position]);
+                let text = String::from_utf8_lossy(&self.paste).into_owned();
+                self.pending.push_back(Event::Paste(text));
+                self.paste.clear();
+                self.in_paste = false;
+                self.take_buffer(position + PASTE_END.len());
+            }
+            None => {
+                let keep = if self.buffer.len() > PASTE_END.len() {
+                    self.buffer.len() - PASTE_END.len()
+                } else {
+                    0
+                };
+                if keep > 0 {
+                    self.paste.extend_from_slice(&self.buffer[..keep]);
+                    self.take_buffer(keep);
+                }
+            }
+        }
+    }
+
+    fn pump(&mut self) {
+        loop {
+            if self.in_paste {
+                let before = self.buffer.len();
+                self.pump_paste();
+                if self.in_paste && self.buffer.len() == before {
+                    break;
+                }
+                if self.in_paste && self.buffer.len() < PASTE_END.len() {
+                    break;
+                }
+                if self.in_paste {
+                    continue;
+                }
+            }
+            if self.buffer.is_empty() {
+                break;
+            }
+            match parse_one(&self.buffer) {
+                Parsed::Event(event, consumed) => {
+                    self.pending.push_back(event);
+                    self.take_buffer(consumed.max(1));
+                }
+                Parsed::PasteStart(consumed) => {
+                    self.in_paste = true;
+                    self.paste.clear();
+                    self.take_buffer(consumed.max(1));
+                }
+                Parsed::Incomplete => break,
+                Parsed::Invalid(consumed) => self.take_buffer(consumed.max(1)),
+            }
+        }
+    }
+
+    fn read_stdin(&mut self) -> io::Result<bool> {
+        let mut chunk = [0u8; 512];
+        let result = linux::read(STDIN, &mut chunk);
+        if result < 0 {
+            let errno = (-result) as i32;
+            if errno == EINTR || errno == EAGAIN {
+                return Ok(false);
+            }
+            return Err(errno_error(errno));
+        }
+        if result == 0 {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "terminal input closed"));
+        }
+        self.buffer.extend_from_slice(&chunk[..result as usize]);
+        self.pump();
+        Ok(true)
+    }
+
+    fn consume_signal(&mut self) {
+        let signal = match &self.signals {
+            Some(value) => value.wait(),
+            None => return,
+        };
+        if let Ok(Signal::WindowChange) = signal {
+            let (columns, rows) = terminal_size().unwrap_or((0, 0));
+            self.pending.push_back(Event::Resize(columns, rows));
+        }
+    }
+
+    fn poll_once(&mut self, timeout_ms: i32) -> io::Result<bool> {
+        let mut fds = [0u8; 16];
+        put_poll_fd(&mut fds, 0, STDIN as i32, POLLIN);
+        let count = if self.signal_fd >= 0 {
+            put_poll_fd(&mut fds, 1, self.signal_fd, POLLIN);
+            2u32
+        } else {
+            1u32
+        };
+        let poll_timeout = if timeout_ms < 0 {
+            u32::MAX
+        } else {
+            timeout_ms as u32
+        };
+        let result = linux::poll(&mut fds, count, poll_timeout);
+        if result < 0 {
+            let errno = (-result) as i32;
+            if errno == EINTR {
+                return Ok(false);
+            }
+            return Err(errno_error(errno));
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        if poll_revents(&fds, 0) != 0 {
+            self.read_stdin()?;
+        }
+        if count == 2 && poll_revents(&fds, 1) != 0 {
+            self.consume_signal();
+        }
+        Ok(true)
+    }
+
+    fn finish_ambiguous_escape(&mut self) {
+        if self.buffer.is_empty() || self.in_paste {
+            return;
+        }
+        if self.buffer[0] == 27 {
+            self.pending.push_back(Event::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )));
+        }
+        self.take_buffer(1);
+        self.pump();
+    }
+
+    /// Wait until an event is ready, or until `timeout` expires.
+    ///
+    /// `None` waits indefinitely. Returns whether an event is ready.
+    pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
+        self.pump();
+        if !self.pending.is_empty() {
+            return Ok(true);
+        }
+        let deadline = match timeout {
+            Some(duration) => Some(Instant::now() + duration),
+            None => None,
+        };
+        loop {
+            self.pump();
+            if !self.pending.is_empty() {
+                return Ok(true);
+            }
+            let ambiguous = !self.in_paste
+                && !self.buffer.is_empty()
+                && (self.buffer[0] == 27 || self.buffer[0] >= 0x80);
+            let mut wait_ms: i32 = if ambiguous { ESC_TIMEOUT_MS as i32 } else { 500 };
+            if let Some(limit) = deadline {
+                let now = Instant::now();
+                if now >= limit {
+                    self.finish_ambiguous_escape();
+                    return Ok(!self.pending.is_empty());
+                }
+                let remaining = limit.duration_since(now).as_millis().min(500) as i32;
+                wait_ms = if ambiguous { remaining.min(ESC_TIMEOUT_MS as i32) } else { remaining };
+                if wait_ms <= 0 {
+                    self.finish_ambiguous_escape();
+                    return Ok(!self.pending.is_empty());
+                }
+            }
+            let ready = self.poll_once(wait_ms)?;
+            self.pump();
+            if !self.pending.is_empty() {
+                return Ok(true);
+            }
+            if !ready && ambiguous {
+                self.finish_ambiguous_escape();
+                if !self.pending.is_empty() {
+                    return Ok(true);
+                }
+            }
+            if let Some(limit) = deadline {
+                if Instant::now() >= limit {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    /// Block until the next terminal event.
+    pub fn read(&mut self) -> io::Result<Event> {
+        loop {
+            if !self.poll(None)? {
+                continue;
+            }
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// Return an event if one arrives within `timeout`.
+    pub fn read_timeout(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if self.poll(Some(timeout))? {
+            Ok(self.pending.pop_front())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Non-blocking read: returns `None` immediately when no event is ready.
+    pub fn try_read(&mut self) -> io::Result<Option<Event>> {
+        if self.poll(Some(Duration::ZERO))? {
+            Ok(self.pending.pop_front())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn put_poll_fd(buffer: &mut [u8], index: usize, fd: i32, events: i16) {
+    let offset = index * 8;
+    write_u32(buffer, offset, fd as u32);
+    let ev = events as u16;
+    buffer[offset + 4] = (ev & 0xff) as u8;
+    buffer[offset + 5] = ((ev >> 8) & 0xff) as u8;
+    buffer[offset + 6] = 0;
+    buffer[offset + 7] = 0;
+}
+
+fn poll_revents(buffer: &[u8], index: usize) -> i16 {
+    u16_at(buffer, index * 8 + 6) as i16
+}
+
+// ── Self-test (pure parser/encoder checks, no terminal needed) ───────────────
+
+pub fn selftest() -> Result<(), String> {
+    let mut out = Vec::new();
+    queue(&mut out, &Command::MoveTo(2, 3));
+    queue(&mut out, &Command::SetForegroundColor(Color::Rgb(1, 2, 3)));
+    queue(&mut out, &Command::SetAttribute(Attribute::Bold));
+    queue(&mut out, &Command::EnterAlternateScreen);
+    let encoded = String::from_utf8_lossy(&out).into_owned();
+    if encoded != "\x1b[4;3H\x1b[38;2;1;2;3m\x1b[1m\x1b[?1049h" {
+        return Err(format!("command encoding mismatch: {encoded:?}"));
+    }
+    let key = parse_one(b"a");
+    match key {
+        Parsed::Event(Event::Key(event), 1) if event.code == KeyCode::Char('a') => {}
+        _ => return Err("plain character parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[A") {
+        Parsed::Event(Event::Key(event), 3) if event.code == KeyCode::Up => {}
+        _ => return Err("arrow key parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[1;5C") {
+        Parsed::Event(Event::Key(event), 6)
+            if event.code == KeyCode::Right && event.modifiers == KeyModifiers::CONTROL => {}
+        _ => return Err("modified arrow parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[97;2:3u") {
+        Parsed::Event(Event::Key(event), 9)
+            if event.code == KeyCode::Char('a') && event.modifiers == KeyModifiers::SHIFT && event.kind == KeyEventKind::Release => {}
+        _ => return Err("kitty CSI-u parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[<0;10;5M") {
+        Parsed::Event(Event::Mouse(mouse), 10)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.column == 9 && mouse.row == 4 => {}
+        _ => return Err("SGR mouse parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[<65;2;3M") {
+        Parsed::Event(Event::Mouse(mouse), 10) if mouse.kind == MouseEventKind::ScrollDown => {}
+        _ => return Err("SGR scroll parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[I") {
+        Parsed::Event(Event::FocusGained, 3) => {}
+        _ => return Err("focus parse failed".to_string()),
+    }
+    match parse_one(b"\x1b[200~") {
+        Parsed::PasteStart(6) => {}
+        _ => return Err("paste start parse failed".to_string()),
+    }
+    let style = Style::new()
+        .fg(Color::AnsiValue(200))
+        .bg(Color::Black)
+        .bold()
+        .underlined();
+    let mut styled_out = Vec::new();
+    queue(&mut styled_out, &Command::PrintStyled(styled(&"hi", style)));
+    let text = String::from_utf8_lossy(&styled_out).into_owned();
+    if !text.contains("hi") || !text.ends_with("\x1b[0m") {
+        return Err("styled print encoding failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[15;2~"), Parsed::Event(Event::Key(event), 7) if event.code == KeyCode::F(5) && event.modifiers == KeyModifiers::SHIFT) {
+        return Err("Shift+F5 parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[1;2P"), Parsed::Event(Event::Key(event), 6) if event.code == KeyCode::F(1) && event.modifiers == KeyModifiers::SHIFT) {
+        return Err("Shift+F1 parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[3~"), Parsed::Event(Event::Key(event), 4) if event.code == KeyCode::Delete) {
+        return Err("Delete parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1bOP"), Parsed::Event(Event::Key(event), 3) if event.code == KeyCode::F(1)) {
+        return Err("SS3 F1 parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[27;5;97~"), Parsed::Event(Event::Key(event), 10) if event.code == KeyCode::Char('a') && event.modifiers == KeyModifiers::CONTROL) {
+        return Err("modifyOtherKeys parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[57441u"), Parsed::Event(Event::Key(event), 8) if event.code == KeyCode::Modifier(ModifierKeyCode::LeftShift)) {
+        return Err("Kitty modifier key parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[57428u"), Parsed::Event(Event::Key(event), 8) if event.code == KeyCode::Media(MediaKeyCode::Play)) {
+        return Err("Kitty media key parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[M *%"), Parsed::Event(Event::Mouse(mouse), 6) if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.column == 9 && mouse.row == 4) {
+        return Err("X10 mouse parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b\x01"), Parsed::Event(Event::Key(event), 2) if event.code == KeyCode::Char('a') && event.modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)) {
+        return Err("Alt+Ctrl parse failed".to_string());
+    }
+    if !matches!(parse_one("\x1bé".as_bytes()), Parsed::Event(Event::Key(event), 3) if event.code == KeyCode::Char('é') && event.modifiers == KeyModifiers::ALT) {
+        return Err("Alt+UTF-8 parse failed".to_string());
+    }
+    if !matches!(parse_one("€".as_bytes()), Parsed::Event(Event::Key(event), 3) if event.code == KeyCode::Char('€')) {
+        return Err("UTF-8 parse failed".to_string());
+    }
+    let mut reader = EventReader {
+        buffer: Vec::new(),
+        pending: VecDeque::new(),
+        signals: None,
+        signal_fd: -1,
+        in_paste: false,
+        paste: Vec::new(),
+    };
+    reader.buffer.extend_from_slice(b"\x1b[200~part1 ");
+    reader.pump();
+    reader.buffer.extend_from_slice(b"part2\x1b[20");
+    reader.pump();
+    reader.buffer.extend_from_slice(b"1~");
+    reader.pump();
+    match reader.pending.pop_front() {
+        Some(Event::Paste(text)) if text == "part1 part2" => {}
+        other => return Err(format!("chunked paste failed: {other:?}")),
+    }
+    let mut bytewise = EventReader {
+        buffer: Vec::new(),
+        pending: VecDeque::new(),
+        signals: None,
+        signal_fd: -1,
+        in_paste: false,
+        paste: Vec::new(),
+    };
+    for &byte in b"\x1b[200~part1 part2\x1b[201~" {
+        bytewise.buffer.push(byte);
+        bytewise.pump();
+    }
+    match bytewise.pending.pop_front() {
+        Some(Event::Paste(text)) if text == "part1 part2" => {}
+        other => return Err(format!("byte-wise paste failed: {other:?}")),
+    }
+    if !matches!(parse_one(b"\x1b["), Parsed::Incomplete) {
+        return Err("incomplete CSI must wait".to_string());
+    }
+    let mut more = Vec::new();
+    queue(&mut more, &Command::Clear(ClearType::All));
+    queue(&mut more, &Command::ScrollUp(3));
+    queue(&mut more, &Command::EnableMouseCapture);
+    queue(&mut more, &Command::PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES | KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+    queue(&mut more, &Command::SetAttributes(Attributes::BOLD | Attributes::ITALIC));
+    queue(&mut more, &Command::SetTitle("hi\x1b!".to_string()));
+    let more_text = String::from_utf8_lossy(&more).into_owned();
+    if !more_text.contains("\x1b[2J") || !more_text.contains("\x1b[3S") || !more_text.contains("\x1b[>3u") || !more_text.contains("\x1b[1;3m") || more_text.contains("\x1b!") {
+        return Err(format!("extended command encoding failed: {more_text:?}"));
+    }
+    let mut extras = Vec::new();
+    queue(&mut extras, &Command::Clear(ClearType::Purge));
+    queue(&mut extras, &Command::ScrollUp(0));
+    queue(&mut extras, &Command::SetSize(80, 24));
+    queue(&mut extras, &Command::SetColors(Colors::new(Color::Red, Color::Rgb(1, 2, 3))));
+    queue(&mut extras, &Command::SetStyle(ContentStyle::new().background_color(Color::Blue).foreground_color(Color::White).attributes(Attributes::ITALIC)));
+    let extras_text = String::from_utf8_lossy(&extras).into_owned();
+    let expected = "\x1b[3J\x1b[8;24;80t\x1b[38;5;9;48;2;1;2;3m\x1b[48;5;12m\x1b[38;5;15m\x1b[3m";
+    if extras_text != expected {
+        return Err(format!("parity command encoding mismatch: {extras_text:?}"));
+    }
+    let mut resets = Vec::new();
+    queue(&mut resets, &Command::SetForegroundColor(Color::Reset));
+    queue(&mut resets, &Command::SetBackgroundColor(Color::Reset));
+    queue(&mut resets, &Command::SetUnderlineColor(Color::Reset));
+    queue(&mut resets, &Command::SetColors(Colors::background(Color::Reset)));
+    if String::from_utf8_lossy(&resets).into_owned() != "\x1b[39m\x1b[49m\x1b[59m\x1b[49m" {
+        return Err("reset colour encoding failed".to_string());
+    }
+    if !matches!(parse_one(b"A"), Parsed::Event(Event::Key(event), 1) if event.code == KeyCode::Char('A') && event.modifiers == KeyModifiers::SHIFT) {
+        return Err("uppercase SHIFT modifier failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1bH"), Parsed::Event(Event::Key(event), 2) if event.code == KeyCode::Char('H') && event.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)) {
+        return Err("Alt+Shift uppercase failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[2D"), Parsed::Event(Event::Key(event), 4) if event.code == KeyCode::Left && event.modifiers == KeyModifiers::SHIFT) {
+        return Err("legacy single-param modifier failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[17~"), Parsed::Event(Event::Key(event), 5) if event.code == KeyCode::F(6)) {
+        return Err("F6 tilde mapping failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[24~"), Parsed::Event(Event::Key(event), 5) if event.code == KeyCode::F(12)) {
+        return Err("F12 tilde mapping failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[15;2:3~"), Parsed::Event(Event::Key(event), 9) if event.code == KeyCode::F(5) && event.modifiers == KeyModifiers::SHIFT && event.kind == KeyEventKind::Release) {
+        return Err("modified tilde kind failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[57441u"), Parsed::Event(Event::Key(event), 8) if event.code == KeyCode::Modifier(ModifierKeyCode::LeftShift) && event.modifiers == KeyModifiers::SHIFT) {
+        return Err("Kitty modifier key modifier bit failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[97:65;2u"), Parsed::Event(Event::Key(event), 10) if event.code == KeyCode::Char('A') && event.modifiers.is_empty()) {
+        return Err("Kitty alternate key failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[32;10;5M"), Parsed::Event(Event::Mouse(mouse), 10) if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.column == 9 && mouse.row == 4) {
+        return Err("rxvt mouse parse failed".to_string());
+    }
+    if !matches!(parse_one(b"\x1b[[A"), Parsed::Event(Event::Key(event), 4) if event.code == KeyCode::F(1)) {
+        return Err("linux console F1 parse failed".to_string());
+    }
+    if parse_cursor_response(b"\x1b[12;5R") != Some((4, 11)) {
+        return Err("cursor response parse failed".to_string());
+    }
+    let mut clip = Vec::new();
+    queue(&mut clip, &Command::CopyToClipboard("hello!".to_string(), ClipboardTarget::Primary));
+    if String::from_utf8_lossy(&clip).into_owned() != "\x1b]52;p;aGVsbG8h\x07" {
+        return Err("OSC 52 clipboard encoding failed".to_string());
+    }
+    Ok(())
+}

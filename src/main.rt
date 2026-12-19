@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+
+//! ratterm demo & interactive event inspector.
+//!
+//! Run `rattle-run --release .` in a 100×30 terminal, or set
+//! `RATTERM_SELFTEST=1` to run the pure parser/encoder self-tests.
+
+mod ratterm;
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use ratterm::*;
+
+fn describe_event(event: &Event) -> String {
+    match event {
+        Event::Key(key) => {
+            let mut mods = String::new();
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                mods.push_str("SHIFT+");
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                mods.push_str("CTRL+");
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                mods.push_str("ALT+");
+            }
+            if key.modifiers.contains(KeyModifiers::SUPER) {
+                mods.push_str("SUPER+");
+            }
+            let mut kind = "";
+            match key.kind {
+                KeyEventKind::Press => {}
+                KeyEventKind::Repeat => kind = " (repeat)",
+                KeyEventKind::Release => kind = " (release)",
+            }
+            let mut state = String::new();
+            if key.state.contains(KeyEventState::KEYPAD) {
+                state.push_str(" keypad");
+            }
+            if key.state.contains(KeyEventState::CAPS_LOCK) {
+                state.push_str(" caps");
+            }
+            if key.state.contains(KeyEventState::NUM_LOCK) {
+                state.push_str(" num");
+            }
+            format!("Key {mods}{:?}{kind}{state}", key.code)
+        }
+        Event::Mouse(mouse) => {
+            let mut mods = String::new();
+            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                mods.push_str("SHIFT ");
+            }
+            if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                mods.push_str("CTRL ");
+            }
+            if mouse.modifiers.contains(KeyModifiers::ALT) {
+                mods.push_str("ALT ");
+            }
+            format!(
+                "Mouse {:?} at col {} row {} {mods}",
+                mouse.kind, mouse.column, mouse.row
+            )
+        }
+        Event::Resize(columns, rows) => format!("Resize to {columns}×{rows}"),
+        Event::FocusGained => "Focus gained".to_string(),
+        Event::FocusLost => "Focus lost".to_string(),
+        Event::Paste(text) => format!("Paste {:?}", text),
+    }
+}
+
+fn run_demo() -> io::Result<()> {
+    // Subscribe to SIGWINCH before creating any other state.
+    let mut reader = EventReader::new()?;
+    let mut raw = RawMode::enable()?;
+    let mut history: Vec<String> = Vec::new();
+    let mut count = 0u32;
+    let mut last = "waiting for input…".to_string();
+    let mut last_resize = terminal_size().unwrap_or((0, 0));
+    let mut frames = 0u64;
+    let mut buffer: Vec<u8> = Vec::with_capacity(4096);
+    let started = Instant::now();
+
+    execute(&[
+        Command::EnterAlternateScreen,
+        Command::EnableMouseCapture,
+        Command::EnableBracketedPaste,
+        Command::EnableFocusChange,
+        Command::PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+        ),
+        Command::Hide,
+    ])?;
+
+    loop {
+        let (columns, rows) = terminal_size().unwrap_or(last_resize);
+        last_resize = (columns, rows);
+        buffer.clear();
+        queue(&mut buffer, &Command::BeginSynchronizedUpdate);
+        queue(&mut buffer, &Command::Clear(ClearType::All));
+        queue(&mut buffer, &Command::MoveTo(0, 0));
+        let header_style = Style::new()
+            .fg(Color::Rgb(255, 244, 230))
+            .bg(Color::AnsiValue(54))
+            .bold();
+        queue(
+            &mut buffer,
+            &Command::PrintStyled(styled(
+                " ✦ ratterm · interactive event inspector ",
+                header_style,
+            )),
+        );
+        queue(&mut buffer, &Command::MoveTo(0, 2));
+        queue(
+            &mut buffer,
+            &Command::Print(format!(
+                " terminal {columns}×{rows}   raw={}   events={count}   frames={frames}   {:?}",
+                raw.is_active(),
+                started.elapsed().as_secs()
+            )),
+        );
+        queue(&mut buffer, &Command::MoveTo(0, 4));
+        queue(
+            &mut buffer,
+            &Command::PrintStyled(styled(
+                &format!(" last event: {last}"),
+                Style::new()
+                    .fg(Color::Rgb(255, 216, 107))
+                    .bg(Color::AnsiValue(236))
+                    .bold(),
+            )),
+        );
+        queue(&mut buffer, &Command::MoveTo(0, 6));
+        queue(&mut buffer, &Command::Print(" Try keys, F1–F12, arrows, Ctrl/Alt combos, mouse, wheel, paste, resize.".to_string()));
+        queue(&mut buffer, &Command::MoveTo(0, 7));
+        queue(
+            &mut buffer,
+            &Command::PrintStyled(
+                styled(
+                    " Styles: bold · dim · italic · underline · reverse · 256-colour · truecolor ",
+                    Style::new()
+                        .fg(Color::Rgb(143, 227, 209))
+                        .bg(Color::Rgb(36, 27, 56))
+                        .bold()
+                        .underlined(),
+                ),
+            ),
+        );
+        queue(&mut buffer, &Command::MoveTo(0, 9));
+        queue(&mut buffer, &Command::Print(" recent events:".to_string()));
+        let start_row = 10usize;
+        let shown = history.len().min((rows as usize).saturating_sub(start_row + 2));
+        let first = history.len() - shown;
+        for (offset, entry) in history[first..].iter().enumerate() {
+            queue(
+                &mut buffer,
+                &Command::MoveTo(2, (start_row + offset) as u16),
+            );
+            queue(
+                &mut buffer,
+                &Command::Print(truncate(entry, columns.saturating_sub(3) as usize)),
+            );
+        }
+        queue(&mut buffer, &Command::MoveTo(0, rows.saturating_sub(1)));
+        queue(
+            &mut buffer,
+            &Command::PrintStyled(styled(
+                " q / Ctrl-C quit · c clear event list · r re-enable raw mode ",
+                Style::new()
+                    .fg(Color::AnsiValue(250))
+                    .bg(Color::AnsiValue(236)),
+            )),
+        );
+        queue(&mut buffer, &Command::EndSynchronizedUpdate);
+        flush(&buffer)?;
+        frames += 1;
+
+        if !reader.poll(Some(Duration::from_millis(120)))? {
+            continue;
+        }
+        match reader.read_timeout(Duration::from_millis(20))? {
+            Some(event) => {
+                let stay = match &event {
+                    Event::Key(key) => {
+                        let quit = key.code == KeyCode::Char('q')
+                            || (key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL));
+                        if key.code == KeyCode::Char('c') && key.modifiers.is_empty() {
+                            history.clear();
+                        }
+                        if key.code == KeyCode::Char('r') && key.modifiers.is_empty() {
+                            let _ = raw.restore();
+                            if let Ok(fresh) = RawMode::enable() {
+                                raw = fresh;
+                            }
+                        }
+                        !quit
+                    }
+                    _ => true,
+                };
+                if !stay {
+                    break;
+                }
+                count += 1;
+                last = describe_event(&event);
+                history.push(format!("#{count} {last}"));
+                if history.len() > 64 {
+                    history.remove(0);
+                }
+            }
+            None => {}
+        }
+    }
+
+    execute(&[
+        Command::PopKeyboardEnhancementFlags,
+        Command::DisableFocusChange,
+        Command::DisableBracketedPaste,
+        Command::DisableMouseCapture,
+        Command::Show,
+        Command::LeaveAlternateScreen,
+    ])?;
+    let _ = raw.restore();
+    println!("ratterm demo finished: {count} events, {frames} frames");
+    Ok(())
+}
+
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn main() -> io::Result<()> {
+    if std::env::var("RATTERM_SELFTEST").is_ok() {
+        return match ratterm::selftest() {
+            Ok(()) => {
+                println!("ratterm selftest: ok");
+                Ok(())
+            }
+            Err(message) => {
+                eprintln!("ratterm selftest failed: {message}");
+                std::process::exit(1);
+            }
+        };
+    }
+    run_demo()
+}
