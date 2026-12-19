@@ -40,6 +40,12 @@ fn errno_error(errno: i32) -> io::Error {
     io::Error::from_raw_os_error(errno)
 }
 
+fn poll_timeout_ms(duration: Duration, cap_ms: u64) -> u32 {
+    let nanos = duration.as_nanos();
+    let ms = (nanos.saturating_add(999_999)) / 1_000_000;
+    ms.min(cap_ms as u128) as u32
+}
+
 fn check(ret: isize) -> io::Result<isize> {
     if ret < 0 {
         Err(errno_error((-ret) as i32))
@@ -1003,7 +1009,7 @@ pub fn cursor_position() -> io::Result<(u16, u16)> {
         if now >= deadline {
             return Err(io::Error::new(ErrorKind::TimedOut, "no cursor position response"));
         }
-        let remaining = deadline.duration_since(now).as_millis().min(100) as u32;
+        let remaining = poll_timeout_ms(deadline.duration_since(now), 100).max(1);
         let mut fds = [0u8; 8];
         put_poll_fd(&mut fds, 0, STDIN as i32, POLLIN);
         let polled = linux::poll(&mut fds, 1, remaining);
@@ -2466,7 +2472,7 @@ impl EventReader {
                     self.finish_ambiguous_escape();
                     return Ok(!self.pending.is_empty());
                 }
-                let remaining = limit.duration_since(now).as_millis().min(500) as i32;
+                let remaining = poll_timeout_ms(limit.duration_since(now), 500).max(1) as i32;
                 wait_ms = if ambiguous { remaining.min(ESC_TIMEOUT_MS as i32) } else { remaining };
                 if wait_ms <= 0 {
                     self.finish_ambiguous_escape();
@@ -2986,12 +2992,11 @@ impl Screen {
         let mut cur_bold = false;
         let mut drew = false;
 
-        queue(out, &Command::BeginSynchronizedUpdate);
+        out.extend_from_slice(b"\x1b[?2026h");
         if clear {
-            queue(out, &Command::Clear(ClearType::All));
+            out.extend_from_slice(b"\x1b[2J");
         }
-        queue(out, &Command::ResetColor);
-        queue(out, &Command::SetAttribute(Attribute::NormalIntensity));
+        out.extend_from_slice(b"\x1b[39;49m\x1b[22m");
 
         for y in 0..self.height {
             let row = y * self.width;
@@ -3020,34 +3025,42 @@ impl Screen {
                     }
                     x += 1;
                 }
-                queue(out, &Command::MoveTo(start as u16, y as u16));
+                out.extend_from_slice(b"\x1b[");
+                push_u32(out, y as u32 + 1);
+                out.push(b';');
+                push_u32(out, start as u32 + 1);
+                out.push(b'H');
                 for cx in start..x {
                     let cell = canvas.cells[row + cx];
                     let fg_changed = cell.fg != cur_fg;
                     let bg_changed = cell.bg != cur_bg;
                     if fg_changed || bg_changed {
-                        queue(
-                            out,
-                            &Command::SetColors(Colors {
-                                foreground: if fg_changed { Some(cell.fg) } else { None },
-                                background: if bg_changed { Some(cell.bg) } else { None },
-                            }),
-                        );
+                        out.extend_from_slice(b"\x1b[");
+                        let mut first = true;
+                        if fg_changed {
+                            push_color_params(out, cell.fg, 38);
+                            first = false;
+                        }
+                        if bg_changed {
+                            if !first {
+                                out.push(b';');
+                            }
+                            push_color_params(out, cell.bg, 48);
+                        }
+                        out.push(b'm');
                         cur_fg = cell.fg;
                         cur_bg = cell.bg;
                     }
                     if cell.bold != cur_bold {
-                        queue(
-                            out,
-                            &Command::SetAttribute(if cell.bold {
-                                Attribute::Bold
-                            } else {
-                                Attribute::NormalIntensity
-                            }),
-                        );
+                        if cell.bold {
+                            out.extend_from_slice(b"\x1b[1m");
+                        } else {
+                            out.extend_from_slice(b"\x1b[22m");
+                        }
                         cur_bold = cell.bold;
                     }
-                    queue(out, &Command::PrintChar(cell.ch));
+                    let mut encoded = [0u8; 4];
+                    out.extend_from_slice(cell.ch.encode_utf8(&mut encoded).as_bytes());
                     drew = true;
                 }
             }
@@ -3056,7 +3069,7 @@ impl Screen {
             out.clear();
             return 0;
         }
-        queue(out, &Command::EndSynchronizedUpdate);
+        out.extend_from_slice(b"\x1b[?2026l");
         self.previous.clear();
         self.previous.extend_from_slice(&canvas.cells);
         out.len()

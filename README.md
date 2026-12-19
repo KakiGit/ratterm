@@ -164,10 +164,13 @@ let bytes = screen.present(&canvas)?;
 ```
 
 `Screen::encode(&canvas, &mut buffer)` is available when the caller wants to
-batch terminal output; `Screen::invalidate()` forces a clear/full redraw after
-an external screen change, and `Canvas::resize(width, height)` resizes/reallocates
-the cell grid for live terminal resizes (the next `Screen` frame clears and
-redraws at the new dimensions automatically).
+batch terminal output without `present`'s per-call buffer; encode writes ANSI
+directly into the provided buffer (no intermediate command objects),
+`Screen::invalidate()` forces a clear/full redraw after an external screen
+change, and `Canvas::resize(width, height)` resizes/reallocates the cell grid
+for live terminal resizes (the next `Screen` frame clears and redraws at the new
+dimensions automatically). `EventReader` rounds poll timeouts up to the next
+millisecond to avoid early-wake frame pacing jitter.
 
 ## Held directional input
 
