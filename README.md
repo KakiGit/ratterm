@@ -8,8 +8,9 @@ written as one portable-in-spirit, dependency-free file: [`src/ratterm.rt`](src/
 - Synchronized updates, bracketed paste, focus events, mouse capture (SGR + legacy X10), Kitty keyboard enhancement flags, line-wrap toggles, title, `SetSize`, OSC 52 clipboard copy
 - Buffered `Command` encoding straight into a `Vec<u8>`, plus single-batch `execute` through direct Linux `write`
 - A non-blocking / timeout-capable `EventReader` with UTF-8 keys, legacy/SS3/CSI/Kitty CSI-u/modifyOtherKeys decoding, SGR/X10/rxvt mouse, paste, focus and `SIGWINCH` resize events
+- `DirectionInput` game-input helper: held WASD/arrow state with true diagonals on key-release terminals and repeat/chord handling on legacy terminals
 - Window size (cells + pixel dimensions), tty detection, cursor position query
-- Interactive demo and built-in parser/encoder self-test
+- Interactive demo and built-in parser/encoder/input-state self-test
 
 Use it by copying `src/ratterm.rt` into your crate's `src/` folder and adding `mod ratterm;`.
 
@@ -127,6 +128,7 @@ Target: x86-64 Linux terminals with ANSI/VT escape support.
 | Keys | legacy, SS3, CSI modifiers, Kitty CSI-u, key kinds + lock/keypad state, UTF-8, Alt/Ctrl/Shift | decoded with the same modifier/kind/state model |
 | Mouse | SGR + legacy X10, down/up/drag/moved/wheel/modifiers | SGR + X10 + rxvt, same event kinds |
 | Focus / paste / resize | `FocusGained`, `FocusLost`, `Paste`, `Resize` | same events; paste is streamed across chunks; `SIGWINCH` signalfd |
+| Held movement (game layer) | Not in crossterm; Termforge provides `DirectionInput` | `DirectionInput` + `Direction`: independent holds + releases on Kitty terminals, repeat/chord diagonal fallback on legacy terminals, clean direction changes |
 | Cursor position query | `cursor::position()` | `cursor_position()` (requires raw mode; call before `EventReader` reads) |
 | Command API | `Command` trait + `queue!` / `execute!` macros | `Command` enum + `queue(&mut Vec<u8>, &Command)` and `execute(&[Command])` |
 
@@ -143,6 +145,26 @@ Target: x86-64 Linux terminals with ANSI/VT escape support.
   `execute` encodes a slice once and writes it in one direct syscall loop. Avoids `fmt`
   machinery and per-command allocations.
 - **`SetTitle` sanitizes** ESC and BEL so user text cannot inject control sequences.
+
+## Held directional input
+
+`DirectionInput` mirrors Termforge's game-input layer:
+
+```rust
+let mut movement = DirectionInput::new();
+// In the event loop (legacy = terminal does not report key releases yet):
+movement.press(key.code, key.kind == KeyEventKind::Repeat, !reliable_release);
+// On KeyEventKind::Release (a Kitty-protocol terminal has just proven it reports these):
+reliable_release = true;
+movement.release(key.code);
+// Once per tick:
+let (dx, dy) = movement.axes(dt, reliable_release, true);
+```
+
+It handles multi-key diagonals, opposite-key replacement, no ghost holds after
+direction changes, and legacy terminals where only auto-repeat presses arrive.
+See [`termpire-rattle`](https://github.com/KakiGit/termpire-rattle) for a game
+using it alongside mouse click/drag movement and mode-based key handling.
 
 ## Performance notes
 

@@ -2274,6 +2274,267 @@ fn poll_revents(buffer: &[u8], index: usize) -> i16 {
     u16_at(buffer, index * 8 + 6) as i16
 }
 
+// ── Held directional input (game helper) ────────────────────────────────────
+//
+// Like termforge's `DirectionInput`: tracks up/down/left/right holds for
+// terminals with key-release reporting (Kitty keyboard protocol) and for legacy
+// terminals, which only send auto-repeat presses with no key-up. On legacy
+// terminals two orthogonal presses form a repeating chord so diagonals work,
+// while a newer direction takes over cleanly without leaving a ghost hold.
+
+const LEGACY_INITIAL_GRACE: f64 = 0.85;
+const LEGACY_REPEAT_GRACE: f64 = 0.20;
+const LEGACY_CHORD_GRACE: f64 = 0.24;
+const CHORD_PRESS_WINDOW: f64 = 0.18;
+const CHORD_REPEAT_WINDOW: f64 = 0.12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub fn from_key(code: KeyCode) -> Option<Self> {
+        match code {
+            KeyCode::Left | KeyCode::Char('a') | KeyCode::Char('A') => Some(Direction::Left),
+            KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => Some(Direction::Right),
+            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => Some(Direction::Up),
+            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => Some(Direction::Down),
+            _ => None,
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Direction::Left => 0,
+            Direction::Right => 1,
+            Direction::Up => 2,
+            Direction::Down => 3,
+        }
+    }
+    fn opposite(self) -> Self {
+        match self {
+            Direction::Left => Direction::Right,
+            Direction::Right => Direction::Left,
+            Direction::Up => Direction::Down,
+            Direction::Down => Direction::Up,
+        }
+    }
+    fn orthogonals(self) -> [Direction; 2] {
+        match self {
+            Direction::Left | Direction::Right => [Direction::Up, Direction::Down],
+            Direction::Up | Direction::Down => [Direction::Left, Direction::Right],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hold {
+    held: bool,
+    repeating: bool,
+    chord: bool,
+    age: f64,
+}
+
+impl Hold {
+    fn press(&mut self, repeated: bool) {
+        if self.held || repeated {
+            self.repeating = true;
+        }
+        self.held = true;
+        self.age = 0.0;
+    }
+    fn release(&mut self) {
+        self.held = false;
+        self.repeating = false;
+        self.chord = false;
+        self.age = 0.0;
+    }
+    fn advance(
+        &mut self,
+        dt: f64,
+        reliable_release: bool,
+        allow_grace: bool,
+        chord_repeating: bool,
+    ) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.age += dt;
+        if reliable_release {
+            if self.age > 5.0 {
+                self.release();
+                return false;
+            }
+            return true;
+        }
+        if self.chord {
+            if !allow_grace && !chord_repeating {
+                return false;
+            }
+            let grace = if chord_repeating {
+                LEGACY_CHORD_GRACE
+            } else {
+                LEGACY_INITIAL_GRACE
+            };
+            if self.age > grace {
+                self.release();
+                false
+            } else {
+                true
+            }
+        } else if self.repeating {
+            if self.age > LEGACY_REPEAT_GRACE {
+                self.release();
+                false
+            } else {
+                true
+            }
+        } else if allow_grace {
+            if self.age > LEGACY_INITIAL_GRACE {
+                self.release();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+}
+
+/// Tracks up/down/left/right holds for a game loop.
+#[derive(Clone, Copy, Default)]
+pub struct DirectionInput {
+    holds: [Hold; 4],
+    chord_repeating: bool,
+}
+
+impl DirectionInput {
+    pub fn new() -> Self {
+        DirectionInput {
+            holds: [Hold::default(); 4],
+            chord_repeating: false,
+        }
+    }
+    pub fn clear(&mut self) {
+        self.holds = [Hold::default(); 4];
+        self.chord_repeating = false;
+    }
+    /// Register a directional key press. `repeated` is true for KeyEventKind::Repeat;
+    /// `legacy` is true while the terminal does not report key releases.
+    /// Returns true for a fresh press (not an auto-repeat).
+    pub fn press(&mut self, code: KeyCode, repeated: bool, legacy: bool) -> bool {
+        let direction = match Direction::from_key(code) {
+            Some(value) => value,
+            None => return false,
+        };
+        let index = direction.index();
+        let was_held = self.holds[index].held;
+        let is_repeat = repeated || was_held;
+        let fresh = !was_held && !repeated;
+        self.holds[direction.opposite().index()].release();
+        if !legacy {
+            self.holds[index].press(is_repeat);
+            return fresh;
+        }
+        if self.holds[index].chord && was_held {
+            self.chord_repeating = true;
+            self.refresh_chord();
+            self.holds[index].press(is_repeat);
+            return false;
+        }
+        if !is_repeat {
+            if let Some(partner) = self.chord_partner(direction) {
+                let keep = [index, partner];
+                self.release_except(&keep);
+                self.holds[partner].chord = true;
+                self.holds[partner].age = 0.0;
+                self.holds[index].press(false);
+                self.holds[index].chord = true;
+                self.chord_repeating = false;
+                return fresh;
+            }
+        }
+        self.release_except(&[index]);
+        self.chord_repeating = false;
+        self.holds[index].press(is_repeat);
+        fresh
+    }
+    pub fn release(&mut self, code: KeyCode) {
+        if let Some(direction) = Direction::from_key(code) {
+            self.holds[direction.index()].release();
+            if !self.has_chord_hold() {
+                self.chord_repeating = false;
+            }
+        }
+    }
+    /// Advance hold timers and return normalized `(x, y)` axes.
+    pub fn axes(&mut self, dt: f64, reliable_release: bool, allow_grace: bool) -> (f64, f64) {
+        let chord_repeating = self.chord_repeating;
+        let mut active = [false; 4];
+        for index in 0..4 {
+            active[index] = self.holds[index].advance(
+                dt,
+                reliable_release,
+                allow_grace,
+                chord_repeating,
+            );
+        }
+        if !self.has_chord_hold() {
+            self.chord_repeating = false;
+        }
+        let x = (if active[1] { 1.0 } else { 0.0 }) - (if active[0] { 1.0 } else { 0.0 });
+        let y = (if active[3] { 1.0 } else { 0.0 }) - (if active[2] { 1.0 } else { 0.0 });
+        (x, y)
+    }
+    fn has_chord_hold(&self) -> bool {
+        for hold in self.holds {
+            if hold.held && hold.chord {
+                return true;
+            }
+        }
+        false
+    }
+    fn chord_partner(&self, direction: Direction) -> Option<usize> {
+        for other in direction.orthogonals() {
+            let index = other.index();
+            let hold = self.holds[index];
+            if !hold.held {
+                continue;
+            }
+            let recent_press = hold.age <= CHORD_PRESS_WINDOW;
+            let recent_repeat = hold.repeating && hold.age <= CHORD_REPEAT_WINDOW;
+            if hold.chord || recent_press || recent_repeat {
+                return Some(index);
+            }
+        }
+        None
+    }
+    fn refresh_chord(&mut self) {
+        for index in 0..4 {
+            if self.holds[index].held && self.holds[index].chord {
+                self.holds[index].age = 0.0;
+            }
+        }
+    }
+    fn release_except(&mut self, keep: &[usize]) {
+        for index in 0..4 {
+            let mut kept = false;
+            for &value in keep {
+                if value == index {
+                    kept = true;
+                }
+            }
+            if !kept {
+                self.holds[index].release();
+            }
+        }
+    }
+}
+
 // ── Self-test (pure parser/encoder checks, no terminal needed) ───────────────
 
 pub fn selftest() -> Result<(), String> {
@@ -2470,6 +2731,48 @@ pub fn selftest() -> Result<(), String> {
     queue(&mut clip, &Command::CopyToClipboard("hello!".to_string(), ClipboardTarget::Primary));
     if String::from_utf8_lossy(&clip).into_owned() != "\x1b]52;p;aGVsbG8h\x07" {
         return Err("OSC 52 clipboard encoding failed".to_string());
+    }
+    // Held directional input: reliable release vs legacy repeat/chords.
+    let mut direction = DirectionInput::new();
+    direction.press(KeyCode::Char('d'), false, false);
+    direction.press(KeyCode::Char('w'), false, false);
+    if direction.axes(0.05, true, true) != (1.0, -1.0) {
+        return Err("reliable diagonal hold failed".to_string());
+    }
+    direction.release(KeyCode::Char('d'));
+    if direction.axes(0.05, true, true) != (0.0, -1.0) {
+        return Err("reliable release failed".to_string());
+    }
+    let mut legacy = DirectionInput::new();
+    legacy.press(KeyCode::Char('d'), false, true);
+    legacy.press(KeyCode::Char('w'), false, true);
+    if legacy.axes(0.05, false, true) != (1.0, -1.0) {
+        return Err("legacy diagonal chord failed".to_string());
+    }
+    for _ in 0..20 {
+        legacy.press(KeyCode::Char('w'), false, true);
+        if legacy.axes(0.05, false, true) != (1.0, -1.0) {
+            return Err("legacy chord repeat failed".to_string());
+        }
+    }
+    for _ in 0..8 {
+        let _ = legacy.axes(0.05, false, true);
+    }
+    if legacy.axes(0.05, false, true) != (0.0, 0.0) {
+        return Err("legacy chord expiry failed".to_string());
+    }
+    let mut turn = DirectionInput::new();
+    turn.press(KeyCode::Char('d'), false, true);
+    let _ = turn.axes(0.3, false, true);
+    turn.press(KeyCode::Char('w'), false, true);
+    if turn.axes(0.05, false, true) != (0.0, -1.0) {
+        return Err("legacy direction change left ghost hold".to_string());
+    }
+    let mut opposite = DirectionInput::new();
+    opposite.press(KeyCode::Char('d'), false, true);
+    opposite.press(KeyCode::Char('a'), false, true);
+    if opposite.axes(0.05, false, true) != (-1.0, 0.0) {
+        return Err("opposite direction replacement failed".to_string());
     }
     Ok(())
 }
