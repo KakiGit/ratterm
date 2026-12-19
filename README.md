@@ -121,7 +121,7 @@ Target: x86-64 Linux terminals with ANSI/VT escape support.
 | Synchronized update | `BeginSynchronizedUpdate`, `EndSynchronizedUpdate` | same `Command` variants |
 | Colours | ANSI (17 + Reset), `AnsiValue(u8)`, RGB; `SetForegroundColor`, `SetBackgroundColor`, `SetUnderlineColor`, `SetColors`, `ResetColor` | `Color`, all five `Command` variants and reset semantics (`39;49;59`) |
 | Attributes / styles | 32 SGR attributes + `Attributes` bitset, `SetAttribute`, `SetAttributes`, `ContentStyle`, `SetStyle`, `PrintStyledContent` | `Attribute`, `Attributes`, `Style`, `ContentStyle`, `Command::SetStyle`, `Command::PrintStyled`, `styled()` |
-| Printing | `Print`, `PrintStyledContent`, `Stylize` methods | `Command::Print`, `Command::PrintStyled`, `styled(text, style)` |
+| Printing | `Print`, `PrintStyledContent`, `Stylize` methods | `Command::Print`, `Command::PrintChar`, `Command::PrintStyled`, `styled(text, style)` |
 | Screen modes | mouse capture, focus change, bracketed paste, line wrap, keyboard enhancement flags push/pop | same `Command` variants |
 | Clipboard (optional `osc52`) | `CopyToClipboard` | `Command::CopyToClipboard(String, ClipboardTarget)` (base64 built in) |
 | Event polling | global `event::poll` / `read` / `EventStream` | stateful `EventReader::{poll, read, read_timeout, try_read}` |

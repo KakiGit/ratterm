@@ -745,6 +745,7 @@ pub enum Command {
     SetStyle(ContentStyle),
     ResetColor,
     Print(String),
+    PrintChar(char),
     PrintStyled(StyledContent),
     BeginSynchronizedUpdate,
     EndSynchronizedUpdate,
@@ -931,6 +932,10 @@ pub fn queue(out: &mut Vec<u8>, command: &Command) {
         Command::SetStyle(style) => queue_content_style(out, *style),
         Command::ResetColor => out.extend_from_slice(b"\x1b[39;49m"),
         Command::Print(value) => out.extend_from_slice(value.as_bytes()),
+        Command::PrintChar(ch) => {
+            let mut encoded = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+        }
         Command::PrintStyled(content) => {
             queue_style(out, content.style);
             out.extend_from_slice(content.text.as_bytes());
@@ -2676,13 +2681,14 @@ pub fn selftest() -> Result<(), String> {
         return Err(format!("extended command encoding failed: {more_text:?}"));
     }
     let mut extras = Vec::new();
+    queue(&mut extras, &Command::PrintChar('▀'));
     queue(&mut extras, &Command::Clear(ClearType::Purge));
     queue(&mut extras, &Command::ScrollUp(0));
     queue(&mut extras, &Command::SetSize(80, 24));
     queue(&mut extras, &Command::SetColors(Colors::new(Color::Red, Color::Rgb(1, 2, 3))));
     queue(&mut extras, &Command::SetStyle(ContentStyle::new().background_color(Color::Blue).foreground_color(Color::White).attributes(Attributes::ITALIC)));
     let extras_text = String::from_utf8_lossy(&extras).into_owned();
-    let expected = "\x1b[3J\x1b[8;24;80t\x1b[38;5;9;48;2;1;2;3m\x1b[48;5;12m\x1b[38;5;15m\x1b[3m";
+    let expected = "▀\x1b[3J\x1b[8;24;80t\x1b[38;5;9;48;2;1;2;3m\x1b[48;5;12m\x1b[38;5;15m\x1b[3m";
     if extras_text != expected {
         return Err(format!("parity command encoding mismatch: {extras_text:?}"));
     }
