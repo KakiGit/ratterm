@@ -841,12 +841,8 @@ fn queue_title(out: &mut Vec<u8>, title: &str) {
     out.push(0x07);
 }
 
-fn queue_osc52(out: &mut Vec<u8>, content: &str, target: ClipboardTarget) {
+fn push_base64(out: &mut Vec<u8>, bytes: &[u8]) {
     const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    out.extend_from_slice(b"\x1b]52;");
-    out.push(target.code() as u8);
-    out.push(b';');
-    let bytes = content.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
         let b0 = bytes[index];
@@ -866,6 +862,13 @@ fn queue_osc52(out: &mut Vec<u8>, content: &str, target: ClipboardTarget) {
         }
         index += 3;
     }
+}
+
+fn queue_osc52(out: &mut Vec<u8>, content: &str, target: ClipboardTarget) {
+    out.extend_from_slice(b"\x1b]52;");
+    out.push(target.code() as u8);
+    out.push(b';');
+    push_base64(out, content.as_bytes());
     out.push(0x07);
 }
 
@@ -1052,6 +1055,261 @@ fn parse_cursor_response(bytes: &[u8]) -> Option<(u16, u16)> {
         index += 1;
     }
     None
+}
+
+// ── RAII terminal session ───────────────────────────────────────────────────
+
+/// Options for [`TerminalSession::enter`].
+#[derive(Clone, Debug, Default)]
+pub struct TerminalOptions {
+    pub alternate_screen: bool,
+    pub mouse_capture: bool,
+    pub keyboard_enhancement: bool,
+    pub hide_cursor: bool,
+    pub title: Option<String>,
+}
+
+impl TerminalOptions {
+    pub fn new() -> Self {
+        TerminalOptions::default()
+    }
+    pub fn alternate_screen(mut self, enabled: bool) -> Self {
+        self.alternate_screen = enabled;
+        self
+    }
+    pub fn mouse_capture(mut self, enabled: bool) -> Self {
+        self.mouse_capture = enabled;
+        self
+    }
+    pub fn keyboard_enhancement(mut self, enabled: bool) -> Self {
+        self.keyboard_enhancement = enabled;
+        self
+    }
+    pub fn hide_cursor(mut self, enabled: bool) -> Self {
+        self.hide_cursor = enabled;
+        self
+    }
+    pub fn title(mut self, title: &str) -> Self {
+        self.title = Some(title.to_string());
+        self
+    }
+}
+
+/// RAII terminal session: enables raw mode and optional screen/mouse/keyboard
+/// features on entry, then restores everything on drop (including errors).
+pub struct TerminalSession {
+    raw: RawMode,
+    options: TerminalOptions,
+}
+
+impl TerminalSession {
+    pub fn enter(options: TerminalOptions) -> io::Result<Self> {
+        let raw = RawMode::enable()?;
+        let mut commands: Vec<Command> = Vec::new();
+        if options.alternate_screen {
+            commands.push(Command::EnterAlternateScreen);
+        }
+        if let Some(title) = &options.title {
+            commands.push(Command::SetTitle(title.clone()));
+        }
+        if options.mouse_capture {
+            commands.push(Command::EnableMouseCapture);
+        }
+        if options.keyboard_enhancement {
+            commands.push(Command::PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+            ));
+        }
+        if options.hide_cursor {
+            commands.push(Command::Hide);
+        }
+        execute(&commands)?;
+        Ok(TerminalSession { raw, options })
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.raw.is_active()
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        self.raw.restore()
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let mut commands: Vec<Command> = Vec::new();
+        if self.options.keyboard_enhancement {
+            commands.push(Command::PopKeyboardEnhancementFlags);
+        }
+        if self.options.mouse_capture {
+            commands.push(Command::DisableMouseCapture);
+        }
+        commands.push(Command::ResetColor);
+        if self.options.hide_cursor {
+            commands.push(Command::Show);
+        }
+        if self.options.alternate_screen {
+            commands.push(Command::LeaveAlternateScreen);
+        }
+        let _ = execute(&commands);
+        let _ = self.raw.restore();
+    }
+}
+
+// ── Kitty graphics protocol helpers ─────────────────────────────────────────
+
+/// Placement and raw pixel format for a Kitty graphics image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KittyPlacement {
+    pub id: u32,
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub width: u32,
+    pub height: u32,
+    pub alpha: bool,
+    pub replace: bool,
+    pub z: i32,
+}
+
+impl KittyPlacement {
+    pub fn new(id: u32, x: u16, y: u16, cols: u16, rows: u16, width: u32, height: u32) -> Self {
+        KittyPlacement {
+            id,
+            x,
+            y,
+            cols,
+            rows,
+            width,
+            height,
+            alpha: false,
+            replace: true,
+            z: 0,
+        }
+    }
+    pub fn alpha(mut self, alpha: bool) -> Self {
+        self.alpha = alpha;
+        self
+    }
+    pub fn replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
+    }
+    pub fn z(mut self, z: i32) -> Self {
+        self.z = z;
+        self
+    }
+}
+
+/// True when the environment advertises a Kitty-graphics-capable terminal.
+pub fn kitty_graphics_available() -> bool {
+    if let Ok(value) = std::env::var("RATTERM_GRAPHICS") {
+        let lower = value.to_lowercase();
+        if lower == "cell" || lower == "off" || lower == "0" || lower == "false" {
+            return false;
+        }
+        if lower == "kitty" || lower == "image" || lower == "on" || lower == "1" {
+            return true;
+        }
+    }
+    if std::env::var_os("TMUX").is_some() {
+        return false;
+    }
+    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
+    term.contains("kitty")
+        || term.contains("ghostty")
+        || term.contains("wezterm")
+        || program.contains("kitty")
+        || program.contains("ghostty")
+        || program.contains("wezterm")
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+}
+
+fn queue_apc(out: &mut Vec<u8>, control: &str) {
+    out.extend_from_slice(b"\\x1b_G");
+    out.extend_from_slice(control.as_bytes());
+    out.extend_from_slice(b"\\x1b\\\\");
+}
+
+/// Queue a raw top-down RGB8 (or RGBA8 when `alpha` is set) image using the
+/// Kitty graphics protocol. `x`, `y`, `cols`, `rows` place it on the cell grid.
+pub fn queue_kitty_image(
+    out: &mut Vec<u8>,
+    placement: KittyPlacement,
+    pixels: &[u8],
+) -> io::Result<()> {
+    let channels = if placement.alpha { 4usize } else { 3usize };
+    let expected = (placement.width as usize)
+        .saturating_mul(placement.height as usize)
+        .saturating_mul(channels);
+    if placement.width == 0 || placement.height == 0 || pixels.len() < expected {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "kitty image dimensions do not match pixel data",
+        ));
+    }
+    if placement.replace {
+        queue_kitty_delete(out, placement.id);
+    }
+    queue(out, &Command::MoveTo(placement.x, placement.y));
+    let mut encoded: Vec<u8> = Vec::new();
+    push_base64(&mut encoded, &pixels[..expected]);
+    const CHUNK: usize = 4096;
+    let total = if encoded.is_empty() {
+        1
+    } else {
+        (encoded.len() + CHUNK - 1) / CHUNK
+    };
+    for index in 0..total {
+        let start = index * CHUNK;
+        let end = (start + CHUNK).min(encoded.len());
+        let chunk = if start < encoded.len() {
+            &encoded[start..end]
+        } else {
+            &encoded[0..0]
+        };
+        let more = if index + 1 < total { 1 } else { 0 };
+        if index == 0 {
+            let format = if placement.alpha { 32 } else { 24 };
+            let control = format!(
+                "a=T,f={},s={},v={},c={},r={},i={},z={},q=2,m={}",
+                format,
+                placement.width,
+                placement.height,
+                placement.cols.max(1),
+                placement.rows.max(1),
+                placement.id,
+                placement.z,
+                more
+            );
+            out.extend_from_slice(b"\\x1b_G");
+            out.extend_from_slice(control.as_bytes());
+            out.push(b';');
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\\x1b\\\\");
+        } else {
+            let control = format!("m={}", more);
+            queue_apc(out, &control);
+            // Replace the trailing ST with ";payload ST".
+            out.truncate(out.len() - 2);
+            out.push(b';');
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\\x1b\\\\");
+        }
+    }
+    Ok(())
+}
+
+/// Delete a previously placed Kitty image id.
+pub fn queue_kitty_delete(out: &mut Vec<u8>, id: u32) {
+    let control = format!("a=d,d=I,i={},q=2", id);
+    queue_apc(out, &control);
 }
 
 // ── Event types ─────────────────────────────────────────────────────────────
@@ -2540,6 +2798,275 @@ impl DirectionInput {
     }
 }
 
+// ── Cell canvas and diffing screen renderer ─────────────────────────────────
+
+/// One styled terminal cell. `Color::Reset` means the terminal default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell {
+            ch: ' ',
+            fg: Color::Reset,
+            bg: Color::Reset,
+            bold: false,
+        }
+    }
+}
+
+impl Cell {
+    pub fn new(ch: char, style: Style) -> Self {
+        let fg = match style.fg {
+            Some(color) => color,
+            None => Color::Reset,
+        };
+        let bg = match style.bg {
+            Some(color) => color,
+            None => Color::Reset,
+        };
+        Cell {
+            ch,
+            fg,
+            bg,
+            bold: style.attributes.contains(Attributes::BOLD),
+        }
+    }
+    pub fn colored(ch: char, fg: Color, bg: Color, bold: bool) -> Self {
+        Cell { ch, fg, bg, bold }
+    }
+    pub fn is_blank(&self) -> bool {
+        self.ch == ' ' && self.fg == Color::Reset && self.bg == Color::Reset && !self.bold
+    }
+}
+
+/// A rectangular grid of [`Cell`]s. Coordinates are signed and clipped, so
+/// off-screen drawing is harmless.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Canvas {
+    width: usize,
+    height: usize,
+    cells: Vec<Cell>,
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize) -> Self {
+        Canvas {
+            width,
+            height,
+            cells: vec![Cell::default(); width * height],
+        }
+    }
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+    pub fn get(&self, x: i32, y: i32) -> Option<Cell> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        if ux >= self.width || uy >= self.height {
+            return None;
+        }
+        Some(self.cells[uy * self.width + ux])
+    }
+    pub fn clear(&mut self, cell: Cell) {
+        for target in &mut self.cells {
+            *target = cell;
+        }
+    }
+    pub fn put_colored(&mut self, x: i32, y: i32, ch: char, fg: Color, bg: Color, bold: bool) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        self.cells[uy * self.width + ux] = Cell::colored(ch, fg, bg, bold);
+    }
+    pub fn put(&mut self, x: i32, y: i32, ch: char, style: Style) {
+        self.put_colored(
+            x,
+            y,
+            ch,
+            style.fg.unwrap_or(Color::Reset),
+            style.bg.unwrap_or(Color::Reset),
+            style.attributes.contains(Attributes::BOLD),
+        );
+    }
+    pub fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, ch: char, style: Style) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + width).min(self.width as i32);
+        let y1 = (y + height).min(self.height as i32);
+        let cell = Cell::new(ch, style);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.cells[py as usize * self.width + px as usize] = cell;
+            }
+        }
+    }
+    pub fn print(&mut self, x: i32, y: i32, text: &str, style: Style) {
+        let mut cursor = x;
+        for ch in text.chars() {
+            self.put(cursor, y, ch, style);
+            cursor += 1;
+        }
+    }
+}
+
+/// Diffing terminal screen backed by a [`Canvas`]. Only changed cells are
+/// emitted, with cached SGR state and synchronized-update framing.
+pub struct Screen {
+    width: usize,
+    height: usize,
+    previous: Vec<Cell>,
+    need_clear: bool,
+}
+
+impl Screen {
+    pub fn new(width: usize, height: usize) -> Self {
+        Screen {
+            width,
+            height,
+            previous: vec![Cell::default(); width * height],
+            need_clear: true,
+        }
+    }
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    /// Force a full clear and redraw on the next frame.
+    pub fn invalidate(&mut self) {
+        self.need_clear = true;
+    }
+
+    /// Encode the diff from the previous frame into `out` and return the byte
+    /// count. Returns 0 when nothing changed (and clears `out`).
+    pub fn encode(&mut self, canvas: &Canvas, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        if canvas.width != self.width || canvas.height != self.height {
+            self.width = canvas.width;
+            self.height = canvas.height;
+            self.previous = vec![Cell::default(); self.width * self.height];
+            self.need_clear = true;
+        }
+        let clear = self.need_clear;
+        self.need_clear = false;
+
+        let mut cur_fg = Color::Reset;
+        let mut cur_bg = Color::Reset;
+        let mut cur_bold = false;
+        let mut drew = false;
+
+        queue(out, &Command::BeginSynchronizedUpdate);
+        if clear {
+            queue(out, &Command::Clear(ClearType::All));
+        }
+        queue(out, &Command::ResetColor);
+        queue(out, &Command::SetAttribute(Attribute::NormalIntensity));
+
+        for y in 0..self.height {
+            let row = y * self.width;
+            let mut x = 0usize;
+            while x < self.width {
+                let cell = canvas.cells[row + x];
+                let draw = if clear {
+                    !cell.is_blank()
+                } else {
+                    cell != self.previous[row + x]
+                };
+                if !draw {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < self.width {
+                    let c = canvas.cells[row + x];
+                    let keep = if clear {
+                        !c.is_blank()
+                    } else {
+                        c != self.previous[row + x]
+                    };
+                    if !keep {
+                        break;
+                    }
+                    x += 1;
+                }
+                queue(out, &Command::MoveTo(start as u16, y as u16));
+                for cx in start..x {
+                    let cell = canvas.cells[row + cx];
+                    let fg_changed = cell.fg != cur_fg;
+                    let bg_changed = cell.bg != cur_bg;
+                    if fg_changed || bg_changed {
+                        queue(
+                            out,
+                            &Command::SetColors(Colors {
+                                foreground: if fg_changed { Some(cell.fg) } else { None },
+                                background: if bg_changed { Some(cell.bg) } else { None },
+                            }),
+                        );
+                        cur_fg = cell.fg;
+                        cur_bg = cell.bg;
+                    }
+                    if cell.bold != cur_bold {
+                        queue(
+                            out,
+                            &Command::SetAttribute(if cell.bold {
+                                Attribute::Bold
+                            } else {
+                                Attribute::NormalIntensity
+                            }),
+                        );
+                        cur_bold = cell.bold;
+                    }
+                    queue(out, &Command::PrintChar(cell.ch));
+                    drew = true;
+                }
+            }
+        }
+        if !drew && !clear {
+            out.clear();
+            return 0;
+        }
+        queue(out, &Command::EndSynchronizedUpdate);
+        self.previous.clear();
+        self.previous.extend_from_slice(&canvas.cells);
+        out.len()
+    }
+
+    /// Encode and write the frame to stdout, returning bytes written.
+    pub fn present(&mut self, canvas: &Canvas) -> io::Result<usize> {
+        let mut buffer: Vec<u8> = Vec::new();
+        let written = self.encode(canvas, &mut buffer);
+        if written == 0 {
+            return Ok(0);
+        }
+        write_all_fd(STDOUT, &buffer)?;
+        Ok(written)
+    }
+}
+
 // ── Self-test (pure parser/encoder checks, no terminal needed) ───────────────
 
 pub fn selftest() -> Result<(), String> {
@@ -2779,6 +3306,60 @@ pub fn selftest() -> Result<(), String> {
     opposite.press(KeyCode::Char('a'), false, true);
     if opposite.axes(0.05, false, true) != (-1.0, 0.0) {
         return Err("opposite direction replacement failed".to_string());
+    }
+    // Canvas and diffing Screen encoder.
+    let mut canvas = Canvas::new(4, 2);
+    canvas.clear(Cell::colored(' ', Color::Reset, Color::Rgb(10, 20, 30), false));
+    canvas.put_colored(1, 0, 'A', Color::Rgb(255, 0, 0), Color::Reset, true);
+    canvas.print(0, 1, "hi", Style::new().fg(Color::AnsiValue(42)).bold());
+    let mut screen = Screen::new(4, 2);
+    let mut first = Vec::new();
+    let first_len = screen.encode(&canvas, &mut first);
+    let first_text = String::from_utf8_lossy(&first).into_owned();
+    if first_len == 0 || !first_text.contains("\x1b[?2026h") || !first_text.contains('A') || !first_text.contains("hi") {
+        return Err("screen first frame encoding failed".to_string());
+    }
+    let mut second = Vec::new();
+    if screen.encode(&canvas, &mut second) != 0 || !second.is_empty() {
+        return Err("screen unchanged frame was not suppressed".to_string());
+    }
+    canvas.put_colored(2, 1, '!', Color::Reset, Color::Reset, false);
+    let mut third = Vec::new();
+    let third_len = screen.encode(&canvas, &mut third);
+    let third_text = String::from_utf8_lossy(&third).into_owned();
+    if third_len == 0 || !third_text.contains('!') || third_text.contains("hi") {
+        return Err("screen diff encoding failed".to_string());
+    }
+    screen.invalidate();
+    let mut fourth = Vec::new();
+    if screen.encode(&canvas, &mut fourth) == 0 || !String::from_utf8_lossy(&fourth).contains("\x1b[2J") {
+        return Err("screen invalidate clear failed".to_string());
+    }
+    let session_options = TerminalOptions::new()
+        .alternate_screen(true)
+        .mouse_capture(true)
+        .keyboard_enhancement(true)
+        .hide_cursor(true)
+        .title("ratterm");
+    if !session_options.alternate_screen || !session_options.mouse_capture || session_options.title.is_none() {
+        return Err("terminal options builder failed".to_string());
+    }
+    let mut kitty = Vec::new();
+    let placement = KittyPlacement::new(7, 1, 2, 4, 3, 2, 2).z(-1);
+    let pixels = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+    if queue_kitty_image(&mut kitty, placement, &pixels).is_err() {
+        return Err("kitty image encoding failed".to_string());
+    }
+    let kitty_text = String::from_utf8_lossy(&kitty).into_owned();
+    if !kitty_text.contains("a=T") || !kitty_text.contains("f=24") || !kitty_text.contains("i=7") {
+        return Err("kitty image control encoding failed".to_string());
+    }
+    if queue_kitty_image(&mut kitty, placement, &[0u8; 3]).is_ok() {
+        return Err("kitty image accepted truncated pixels".to_string());
+    }
+    queue_kitty_delete(&mut kitty, 7);
+    if !String::from_utf8_lossy(&kitty).contains("a=d,d=I,i=7") {
+        return Err("kitty delete encoding failed".to_string());
     }
     Ok(())
 }

@@ -9,8 +9,11 @@ written as one portable-in-spirit, dependency-free file: [`src/ratterm.rt`](src/
 - Buffered `Command` encoding straight into a `Vec<u8>`, plus single-batch `execute` through direct Linux `write`
 - A non-blocking / timeout-capable `EventReader` with UTF-8 keys, legacy/SS3/CSI/Kitty CSI-u/modifyOtherKeys decoding, SGR/X10/rxvt mouse, paste, focus and `SIGWINCH` resize events
 - `DirectionInput` game-input helper: held WASD/arrow state with true diagonals on key-release terminals and repeat/chord handling on legacy terminals
+- `TerminalSession` RAII setup/teardown for raw mode, alternate screen, mouse capture, keyboard enhancement flags, cursor visibility and title
+- `Canvas` + `Screen` diff renderer: truecolor styled cells, only changed cells emitted, cached SGR state, synchronized-update framing, resize/invalidate handling
+- Low-level Kitty graphics protocol helpers (`KittyPlacement`, `queue_kitty_image`, `queue_kitty_delete`, `kitty_graphics_available`) for raw RGB/RGBA images
 - Window size (cells + pixel dimensions), tty detection, cursor position query
-- Interactive demo and built-in parser/encoder/input-state self-test
+- Interactive demo and built-in parser/encoder/input-state/Canvas/Screen/Kitty self-test
 
 Use it by copying `src/ratterm.rt` into your crate's `src/` folder and adding `mod ratterm;`.
 
@@ -111,7 +114,9 @@ Target: x86-64 Linux terminals with ANSI/VT escape support.
 
 | Area | crossterm | ratterm |
 |---|---|---|
-| Raw mode | `terminal::enable_raw_mode` / `disable_raw_mode` | `RawMode::enable()` RAII guard, `restore()`, `is_active()` |
+| Raw mode / session | `terminal::enable_raw_mode` / `disable_raw_mode` | `RawMode::enable()` RAII guard, `restore()`, `is_active()`; `TerminalSession::enter(TerminalOptions::new()...)` sets up and restores screen/mouse/flags/cursor/title |
+| Frame rendering | none (caller queues cells/commands) | `Canvas` styled cell grid + `Screen` diff encoder with cached SGR and synchronized updates |
+| Kitty graphics | helper via separate feature/crate | `KittyPlacement`, `queue_kitty_image` (raw RGB/RGBA, chunked base64), `queue_kitty_delete`, `kitty_graphics_available()` |
 | TTY check / raw check | `tty::is_tty`, `terminal::is_raw_mode_enabled` | `is_tty(fd)`, `is_raw_mode_enabled()` |
 | Terminal size | `terminal::size`, `terminal::window_size` (+ pixel dims) | `terminal_size()`, `window_size()` with `WindowSize` |
 | Alternate screen | `EnterAlternateScreen`, `LeaveAlternateScreen` | same `Command` variants |
@@ -145,6 +150,22 @@ Target: x86-64 Linux terminals with ANSI/VT escape support.
   `execute` encodes a slice once and writes it in one direct syscall loop. Avoids `fmt`
   machinery and per-command allocations.
 - **`SetTitle` sanitizes** ESC and BEL so user text cannot inject control sequences.
+
+## Buffered screen rendering
+
+```rust
+let mut screen = Screen::new(80, 24);
+let mut canvas = Canvas::new(80, 24);
+canvas.clear(Cell::colored(' ', Color::Reset, Color::Rgb(12, 10, 30), false));
+canvas.print(2, 1, "ratterm", Style::new().fg(Color::Rgb(255, 209, 102)).bold());
+canvas.put_colored(4, 4, '█', Color::Rgb(111, 231, 210), Color::Reset, true);
+// Only changed cells are written; unchanged frames emit 0 bytes.
+let bytes = screen.present(&canvas)?;
+```
+
+`Screen::encode(&canvas, &mut buffer)` is available when the caller wants to
+batch terminal output; `Screen::invalidate()` forces a clear/full redraw after
+an external screen change.
 
 ## Held directional input
 
